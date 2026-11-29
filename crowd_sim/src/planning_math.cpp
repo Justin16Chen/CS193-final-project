@@ -49,20 +49,19 @@ Vector2d get_future_robot_position(Vector2d robot_position, double robot_heading
 }
 
 double calculate_dist_cost(PredictParams predict_params, const vec2d_list& positions, Vector2d robot_position, bool& too_close) {
+  too_close = false;
   if (positions.size() == 0) {
     return 0;
   }
-  // Gaussian bump per agent: dist_cost at zero distance, falling to
-  // dist_cost * e^-0.5 at distance b. Smooth and bounded, so no agent can
-  // dominate the way 1/d did, and far agents fade out without a hard cutoff.
+  // Gaussian cost per agent
   double two_b_sq = 2. * predict_params.dist_cost_guassian_b * predict_params.dist_cost_guassian_b;
   double total = 0;
-  too_close = false;
   for (Vector2d position : positions) {
     double dist_sq = (position - robot_position).squaredNorm();
     if (!std::isfinite(dist_sq))
       continue;  // never let a bad estimate silently zero the cost
     double amount = std::exp(-dist_sq / two_b_sq);
+    // weight the ones that are too close much harsher
     if (sqrt(dist_sq) < predict_params.min_valid_dist)
       amount *= sqrt(amount);
     total += amount;
