@@ -2,25 +2,9 @@
 """Plot the planner's cost grid for tuning controller_params.yaml.
 
 Modes
-  plot_costs.py              one grid: save a PNG to crowd_sim/tuning/ and open it
-  plot_costs.py --video      live window that follows the planner; press 's' to save a PNG
-  plot_costs.py --reload     push predict_params.* from the yaml to the running controller,
-                             ask it to re-plan from its last scan, then plot (combines with --video)
-
-Workflow for a paused sim
-  1. run the sim and drive into a situation worth looking at
-  2. pause Gazebo (the controller stops planning, so its last grid is the paused instant)
-  3. plot_costs.py, look, edit predict_params in controller_params.yaml
-  4. plot_costs.py --reload, repeat. The live planner uses the pushed parameters once you resume.
-
-Panels: the five cost components (speed x angular velocity), two slices of the total
-through the chosen cell, and a top-down map of the scene the grid was computed from:
-kart and heading, chosen path over the horizon, goal, estimated agents with their
-velocity arrows and constant-velocity predicted paths. The map is centred on the kart
-and world-aligned (x right, y up), so agent headings read the same as in Gazebo.
-
-The controller publishes crowd_interfaces/CostGrid on /cost_grid with transient-local
-QoS, depth 1, so a late-joining subscriber still receives the most recent grid.
+  plot_costs.py
+  plot_costs.py --video      
+  plot_costs.py --reload     
 """
 import argparse
 import os
@@ -67,7 +51,6 @@ GRID_QOS = QoSProfile(depth=1,
 # ----------------------------------------------------------------------------- ROS side
 
 def load_predict_params(yaml_path):
-    """predict_params.* from controller_params.yaml as rclpy Parameters."""
     with open(yaml_path) as f:
         doc = yaml.safe_load(f)
     try:
@@ -77,30 +60,33 @@ def load_predict_params(yaml_path):
     return [Parameter(PARAM_PREFIX + k, Parameter.Type.DOUBLE, float(v)) for k, v in section.items()]
 
 
+# helper function call a request from a client with proper error handling
 def call(node, client, request, what, timeout_s):
     if not client.wait_for_service(timeout_sec=timeout_s):
-        raise SystemExit(f"{what}: service {client.srv_name} not available. Is the controller running?")
+        raise SystemExit(f"{what}: service {client.srv_name} not available")
     future = client.call_async(request)
     rclpy.spin_until_future_complete(node, future, timeout_sec=timeout_s)
     if not future.done():
         raise SystemExit(f"{what}: no response within {timeout_s:.0f}s")
     return future.result()
 
-
+# python ros2 node that subscribes to cost_grid
 class GridSource:
-    """One node + one subscription that lasts for the whole run (one-shot or live)."""
-
     def __init__(self):
         self.node = Node("plot_costs")
         self.inbox = []
         self.node.create_subscription(CostGrid, "cost_grid", self.inbox.append, GRID_QOS)
 
+    # drains stale cost grid messages
     def drain(self, seconds):
         t_end = time.monotonic() + seconds
         while time.monotonic() < t_end:
             rclpy.spin_once(self.node, timeout_sec=0.05)
         self.inbox.clear()
 
+    # reads the new controller params from the controller_params.yaml file
+    # and calls the SetParameters request that ROS2 provides to update the params
+    # of the controller node
     def reload(self, yaml_path, timeout_s):
         """Push predict_params.* to the controller and ask it to replan from its last scan."""
         self.drain(0.5)  # the cached (stale) grid arrives on subscribe; never plot it as the reload result
@@ -118,15 +104,16 @@ class GridSource:
             raise SystemExit(f"replan failed: {res.message}")
         print(f"replanned: {res.message}")
 
+    # waits for a new cost grid message for up to timeout_s seconds
+    # returns None if none arrives
     def wait(self, timeout_s):
-        """Block until a grid arrives; returns it or None."""
         deadline = time.monotonic() + timeout_s
         while not self.inbox and time.monotonic() < deadline:
             rclpy.spin_once(self.node, timeout_sec=0.1)
         return self.latest()
 
+    # drain all from the ros2 side into self.inbox and return the most recent
     def poll(self):
-        """Non-blocking: process pending callbacks, return the newest grid or None."""
         for _ in range(50):
             before = len(self.inbox)
             rclpy.spin_once(self.node, timeout_sec=0.0)
@@ -134,11 +121,12 @@ class GridSource:
                 break
         return self.latest()
 
+    # pulls the most recent and clears it
     def latest(self):
         if not self.inbox:
             return None
         msg = self.inbox[-1]
-        self.inbox.clear()   # only ever draw the newest; a backlog would lag the display
+        self.inbox.clear()
         return msg
 
     def close(self):
@@ -147,9 +135,8 @@ class GridSource:
 
 # ----------------------------------------------------------------------------- geometry
 
+# used for drawing the arced paths in the display on the very right
 def arc_points(x, y, yaw, speed, ang_vel, horizon, n=40):
-    """Points along the constant-curvature path the planner assumes (same formula as
-    get_future_robot_position in planning_math.cpp)."""
     t = np.linspace(0.0, horizon, n)
     if abs(ang_vel) < 1e-5:
         lx, ly = speed * t, np.zeros_like(t)
