@@ -1,5 +1,6 @@
 #include "crowd_sim/lidar.hpp"
 #include "crowd_sim/utils.hpp"
+#include <limits>
 #include <tf2/utils.h>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
 #include "crowd_sim/rviz_helper.hpp"
@@ -31,8 +32,15 @@ MarkerArray create_lidar_markers(const LaserScan& raw_scan, rclcpp::Time time, P
   marker_array.markers.push_back(create_clear_marker("lidar_lines", time));
  
   ColorRGBA color = make_color(0.2, 0.8, 0.2, 1);
+  double rays_per_radian = 0.5 / DEG2RAD(1.);
+  double min_angle_between_rays = 1. / rays_per_radian;
+  double last_drawn_angle = -std::numeric_limits<double>::infinity();
   for (long unsigned int i = 0; i < scan.ranges.size(); i++) {
     double angle = start_angle + i * scan.angle_increment;
+    if (angle - last_drawn_angle < min_angle_between_rays) {
+      continue;
+    }
+    last_drawn_angle = angle;
     Vector3d dir(std::cos(angle), std::sin(angle), 0.);
     double dist = scan.ranges[i];
     Vector3d offset = dir * dist;
@@ -105,6 +113,10 @@ std::vector<Vector2d> estimate_agent_positions(const LaserScan& scan,
       total_dist += dist;
     }
     prev_dist = dist;
+  }
+  // flush the blob that runs to the end of the scan
+  if (start_idx != -1) {
+    add_est_positions(positions, scan, est_params, lidar_pose, start_idx, scan.ranges.size(), total_dist);
   }
   num++;
   return positions;

@@ -1,14 +1,29 @@
 #include "crowd_sim/planning_math.hpp"
+#include "crowd_sim/match.hpp"
 #include <cmath>
 
+std::vector<Vector2d> estimate_velocities(std::vector<Vector2d> old_positions,
+                                          std::vector<Vector2d> new_positions,
+                                          double dt, double d_max, double max_speed) {
+    std::vector<Vector2d> vel(new_positions.size(), Vector2d::Zero());
+    if (dt < 1e-5)
+      return vel;
 
-double calculate_angle_traveled(OutputInfo output_info) {
-  if (std::abs(output_info.ang_vel) < 0.00001)
-    return 0;
-  double radius_of_curvature = output_info.speed / output_info.ang_vel;
-  double arc_length_traveled = output_info.speed * output_info.time;
-  return arc_length_traveled / radius_of_curvature;
+    MatchResult r = match(old_positions, new_positions, d_max);
+    for (auto [i, j] : r.matches) {
+        Vector2d v = (new_positions[j] - old_positions[i]) / dt;
+        // a single noisy frame (small dt or estimate jitter) must not produce
+        // an implausible speed that flings the predicted agent out of the scene
+        double speed = v.norm();
+        if (speed > max_speed)
+            v *= max_speed / speed;
+        vel[j] = v;
+    }
+
+    return vel;
 }
+
+
 
 vec2d_list get_future_positions(const vec2d_list& positions, const vec2d_list& velocities, double time) {
   vec2d_list future_positions(positions.size(), Vector2d::Zero());
@@ -27,46 +42,87 @@ Vector2d get_future_robot_position(Vector2d robot_position, double robot_heading
   else {
     // if ang_vel is negative, this will be negative
     double radius = output_info.speed / output_info.ang_vel;
-    double angle_traveled = linear_distance / radius;
+    double angle_traveled = output_info.ang_vel * output_info.time; 
     local_displacement = Vector2d(radius * sin(angle_traveled), radius * (1 - cos(angle_traveled)));
   }
   return Eigen::Rotation2Dd(robot_heading) * local_displacement + robot_position;
 }
 
-double calculate_dist_cost(PredictParams predict_params, const vec2d_list& positions, Vector2d robot_position) {
+double calculate_dist_cost(PredictParams predict_params, const vec2d_list& positions, Vector2d robot_position, bool& too_close) {
   if (positions.size() == 0) {
     return 0;
   }
+  // Gaussian bump per agent: dist_cost at zero distance, falling to
+  // dist_cost * e^-0.5 at distance b. Smooth and bounded, so no agent can
+  // dominate the way 1/d did, and far agents fade out without a hard cutoff.
+  double two_b_sq = 2. * predict_params.dist_cost_guassian_b * predict_params.dist_cost_guassian_b;
   double total = 0;
+  too_close = false;
   for (Vector2d position : positions) {
-    double squared_norm = (position - robot_position).squaredNorm();
-    if (squared_norm <= predict_params.ignore_dist_threshold_squared) 
-      total += squared_norm;
+    double dist_sq = (position - robot_position).squaredNorm();
+    if (!std::isfinite(dist_sq))
+      continue;  // never let a bad estimate silently zero the cost
+    double amount = std::exp(-dist_sq / two_b_sq);
+    if (sqrt(dist_sq) < predict_params.min_valid_dist)
+      amount *= sqrt(amount);
+    total += amount;
   }
-  if (total < 0.00001) {
-    return 0;
-  }
-  return predict_params.dist_cost / total;
+  return predict_params.dist_cost * total;
 }
 
-double calculate_away_from_goal_cost(PredictParams predict_params, Vector2d robot_position, double robot_heading,
+/*
+ * robot_position and robot_heading are the CURRENT position and heading of the robot.
+ * Returns away_from_goal_cost * (closest distance between the goal and the path the
+ * robot actually drives during output_info.time). Passing through the goal costs 0,
+ * so fast candidates are not penalised for overshooting.
+ */
+double calculate_dist_from_goal_cost(PredictParams predict_params, Vector2d robot_position, double robot_heading,
   Vector2d goal_position, OutputInfo output_info) {
 
-  Vector2d robot_to_goal_dir = (goal_position - robot_position).normalized();
-  double angle_traveled = calculate_angle_traveled(output_info);
-  double final_angle = angle_traveled + robot_heading;
-  Vector2d velocity_dir = Vector2d(cos(final_angle), sin(final_angle));
-  double dot_prod = robot_to_goal_dir.dot(velocity_dir);
-  double corrected = -(dot_prod * 0.5 - 0.5); // 0 is good, 1 is bad
-  corrected *= corrected;
-  return corrected * output_info.speed * predict_params.away_from_goal_cost; // scale accordingly
+  // motion is characterized with a line equation
+  if (std::abs(output_info.ang_vel) < 1e-3) {
+    // parametric line equation: r(t)=(a t + c, b t + d), direction (a,b) is a unit
+    // vector so t is distance along the line; robot_position = (c,d)
+    Vector2d direction = Vector2d(cos(robot_heading), sin(robot_heading));
+    double min_cost_t = direction.dot(goal_position - robot_position);
+    double max_t = output_info.speed * output_info.time;
+    if (min_cost_t > max_t || min_cost_t < 0)
+      min_cost_t = max_t;
+    Vector2d point_at_min = direction * min_cost_t + robot_position;
+    double dist_at_min = (point_at_min - goal_position).norm();
+    return predict_params.away_from_goal_cost * dist_at_min;
+  }
+
+  // motion is characterized with a circle: in the robot frame (robot at the origin
+  // heading +x) the circle is centred at (0, radius) and the point at arc angle phi
+  // is centre + radius * (sin phi, -cos phi). phi runs from 0 to ang_vel * time.
+  double radius = output_info.speed / output_info.ang_vel; // negative for a right turn
+  Vector2d goal_rel_robot = Eigen::Rotation2Dd(-robot_heading) * (goal_position - robot_position);
+  Vector2d goal_rel_circle = goal_rel_robot - Vector2d(0, radius);
+  double sign_radius = std::copysign(1.0, radius);
+  // arc angle of the closest point on the full circle: where the ray from the centre
+  // through the goal meets the circle. The sign folds in because a negative radius
+  // flips which way (sin phi, -cos phi) points along that ray.
+  double angle_to_goal = atan2(sign_radius * goal_rel_circle.x(), -sign_radius * goal_rel_circle.y());
+  double angle_traveled = output_info.ang_vel * output_info.time;
+  // in range only if the closest point lies on the traveled arc: same direction as the
+  // turn and not further around than the arc goes
+  bool same_direction = angle_to_goal * angle_traveled >= 0;
+  if (same_direction && std::abs(angle_to_goal) <= std::abs(angle_traveled)) {
+    double dist_at_min = std::abs(goal_rel_circle.norm() - std::abs(radius));
+    return predict_params.away_from_goal_cost * dist_at_min;
+  }
+  // otherwise the endpoint of the arc
+  Vector2d final_robot_position = get_future_robot_position(robot_position, robot_heading, output_info);
+  double dist_end = (goal_position - final_robot_position).norm();
+  return predict_params.away_from_goal_cost * dist_end;
 }
 
 double calculate_diff_from_prev_output_cost(PredictParams predict_params, OutputInfo cur_output, OutputInfo prev_output) {
   if (predict_params.diff_from_prev_output_cost < 0.0001)
     return 0;
-  double prev_angle_traveled = calculate_angle_traveled(prev_output);
-  double cur_angle_traveled = calculate_angle_traveled(cur_output);
+  double prev_angle_traveled = prev_output.ang_vel * prev_output.time;
+  double cur_angle_traveled = cur_output.ang_vel * cur_output.time;
   Vector2d prev_vel = Vector2d(cos(prev_angle_traveled), sin(prev_angle_traveled)) * prev_output.speed;
   Vector2d cur_vel = Vector2d(cos(cur_angle_traveled), sin(cur_angle_traveled)) * cur_output.speed;
   return (cur_vel - prev_vel).squaredNorm() * predict_params.diff_from_prev_output_cost;

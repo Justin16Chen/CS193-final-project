@@ -19,6 +19,7 @@ struct EstimationParams {
   double max_lidar_dist_diff;
   double agent_width;
   double max_position_dist_diff;
+  double max_agent_speed;  // m/s, clamp on estimated agent velocity
 };
 
 LaserScan clean_lidar_scan(LaserScan raw_scan);

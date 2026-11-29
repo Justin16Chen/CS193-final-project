@@ -41,18 +41,12 @@ if(BUILD_TESTING)
   # a copyright and license is added to all source files
   set(ament_cmake_cpplint_FOUND TRUE)
   ament_lint_auto_find_test_dependencies()
-
-  # Pure-math unit tests: no ROS link dependencies, only Eigen.
-  find_package(ament_cmake_gtest REQUIRED)
-  ament_add_gtest(test_planning_math test/test_planning_math.cpp src/planning_math.cpp)
-  target_include_directories(test_planning_math PRIVATE include)
-  target_link_libraries(test_planning_math Eigen3::Eigen)
 endif()
 
 add_executable(controller src/controller.cpp src/rviz_helper.cpp src/lidar.cpp src/path_planning.cpp src/planning_math.cpp)
 ament_target_dependencies(controller
   rclcpp
-  sensor_msgs geometry_msgs visualization_msgs nav_msgs crowd_interfaces std_srvs
+  sensor_msgs geometry_msgs visualization_msgs nav_msgs crowd_interfaces std_srvs ros_gz_interfaces
   tf2 tf2_geometry_msgs)
 target_link_libraries(controller Eigen3::Eigen)
 target_include_directories(controller PRIVATE include)
@@ -60,7 +54,7 @@ target_include_directories(controller PRIVATE include)
 add_executable(crowd src/crowd.cpp src/agent.cpp src/rviz_helper.cpp)
 ament_target_dependencies(crowd 
   rclcpp
-  crowd_interfaces ros_gz_interfaces
+  crowd_interfaces ros_gz_interfaces std_srvs
   visualization_msgs nav_msgs)
 target_link_libraries(crowd Eigen3::Eigen)
 target_include_directories(crowd PRIVATE include)

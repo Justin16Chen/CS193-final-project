@@ -1,5 +1,4 @@
 #include "crowd_sim/path_planning.hpp"
-#include "crowd_sim/match.hpp"
 #include "crowd_sim/rviz_helper.hpp"
 #include "crowd_sim/utils.hpp"
 #include <assert.h>
@@ -8,19 +7,6 @@
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
 
 using Eigen::Vector3d;
-
-std::vector<Vector2d> estimate_velocities(std::vector<Vector2d> old_positions,
-                                          std::vector<Vector2d> new_positions,
-                                          double dt, double d_max) {
-    // one velocity per NEW position; unmatched (newly seen) agents default to zero
-    std::vector<Vector2d> vel(new_positions.size(), Vector2d::Zero());
-
-    MatchResult r = match(old_positions, new_positions, d_max);
-    for (auto [i, j] : r.matches)
-        vel[j] = (new_positions[j] - old_positions[i]) / dt;
-
-    return vel;
-}
 
 vec2d_list smooth_velocities(const std::vector<vec2d_list> & prev_velocities,
                              const SmoothParams& smooth_params) {
@@ -101,10 +87,11 @@ PlanResult calculate_output(const vec2d_list& positions, const vec2d_list& veloc
   grid.ang_vels.reserve(num_angular_vels);
   for (int i = 0; i < num_angular_vels; i++) grid.ang_vels.push_back(IDX_TO_ANGULAR_VEL(predict, i));
 
-  int min_speed_idx = 0;
-  int min_ang_vel_idx = 0;
+  int min_speed_idx = -1;
+  int min_ang_vel_idx = -1;
   for (int speed_idx = 0; speed_idx < num_speeds; speed_idx++) {
     double speed = IDX_TO_SPEED(predict, speed_idx);
+    bool any_time_too_close = false;
     for (int ang_vel_idx = 0; ang_vel_idx < num_angular_vels; ang_vel_idx++) {
       double ang_vel = IDX_TO_ANGULAR_VEL(predict, ang_vel_idx);
       size_t cell = (size_t)speed_idx * num_angular_vels + ang_vel_idx;
@@ -119,27 +106,60 @@ PlanResult calculate_output(const vec2d_list& positions, const vec2d_list& veloc
         vec2d_list future_positions = get_future_positions(positions, velocities, time);
         Vector2d future_robot_position = get_future_robot_position(robot_position, robot_heading, output_info);
 
-        double dist_cost = calculate_dist_cost(predict, positions, future_robot_position);
-        double away_from_goal_cost = calculate_away_from_goal_cost(predict, robot_position, robot_heading, goal_position, output_info);
-        double diff_from_prev_output_cost = calculate_diff_from_prev_output_cost(predict, output_info, prev_output_info);
-        double diff_from_preferred_speed_cost = calculate_diff_from_preferred_speed_cost(predict, speed);
-
-        // total is accumulated per time step in this exact order so it is
-        // bit-identical to the pre-CostGrid planner; the per-component arrays
-        // are bookkeeping for plot_costs.py only.
-        grid.total[cell] += dist_cost + away_from_goal_cost +
-          diff_from_prev_output_cost + diff_from_preferred_speed_cost;
+        bool too_close;
+        double dist_cost = calculate_dist_cost(predict, future_positions, future_robot_position, too_close);
+        if (too_close)
+          any_time_too_close = true;
+        if (!COST_IS_VALID(dist_cost)) {
+          grid.dist[cell] = dist_cost;
+          break;
+        }
         grid.dist[cell] += dist_cost;
-        grid.away_from_goal[cell] += away_from_goal_cost;
-        grid.diff_from_prev[cell] += diff_from_prev_output_cost;
-        grid.diff_from_preferred[cell] += diff_from_preferred_speed_cost;
       }
-      size_t min_cell = (size_t)min_speed_idx * num_angular_vels + min_ang_vel_idx;
-      if (grid.total[cell] < grid.total[min_cell]) {
-        min_speed_idx = speed_idx;
-        min_ang_vel_idx = ang_vel_idx;
+      bool valid_cost = COST_IS_VALID(grid.dist[cell]);
+      if (valid_cost) { // still want to compute other values for debugging
+        grid.dist[cell] /= num_times; // normalize the distance
+      }
+      // square the cost if any timestep got too close to an agent
+      if (any_time_too_close) {
+        grid.dist[cell] *= sqrt(grid.dist[cell]);
+      }
+      grid.total[cell] = grid.dist[cell];
+
+      OutputInfo output_info = {
+        .speed = speed,
+        .ang_vel = ang_vel,
+        .time = predict.ahead_time
+      };
+      prev_output_info.time = predict.ahead_time;
+      double away_from_goal_cost = calculate_dist_from_goal_cost(predict, robot_position, robot_heading, goal_position, output_info);
+      double diff_from_prev_output_cost = calculate_diff_from_prev_output_cost(predict, output_info, prev_output_info);
+      double diff_from_preferred_speed_cost = calculate_diff_from_preferred_speed_cost(predict, speed);
+      grid.away_from_goal[cell] += away_from_goal_cost;
+      grid.diff_from_prev[cell] += diff_from_prev_output_cost;
+      grid.diff_from_preferred[cell] += diff_from_preferred_speed_cost;
+
+      // update update total cost and pick if the dist_cost is valid
+      if (valid_cost) {
+        grid.total[cell] += away_from_goal_cost + diff_from_prev_output_cost + diff_from_preferred_speed_cost;
+        bool found_new_min = false;
+        if (min_speed_idx == -1)
+          found_new_min = true;
+        else {
+          size_t min_cell = (size_t)min_speed_idx * num_angular_vels + min_ang_vel_idx;
+          found_new_min = grid.total[cell] < grid.total[min_cell];
+        }
+        if (found_new_min) {
+          min_speed_idx = speed_idx;
+          min_ang_vel_idx = ang_vel_idx;
+        }
       }
     }
+  }
+  if (min_speed_idx == -1) {
+    // every cell is invalid: fall back to max speed, straight ahead
+    min_speed_idx = num_speeds - 1;
+    min_ang_vel_idx = ANGULAR_VEL_TO_IDX(predict, 0.);
   }
   grid.best_speed_idx = min_speed_idx;
   grid.best_ang_vel_idx = min_ang_vel_idx;
@@ -149,8 +169,20 @@ PlanResult calculate_output(const vec2d_list& positions, const vec2d_list& veloc
   grid.goal_x = goal_position.x();
   grid.goal_y = goal_position.y();
   grid.num_agents = positions.size();
+  grid.agent_x.reserve(positions.size());
+  grid.agent_y.reserve(positions.size());
+  grid.agent_vx.reserve(positions.size());
+  grid.agent_vy.reserve(positions.size());
+  for (size_t i = 0; i < positions.size(); i++) {
+    grid.agent_x.push_back(positions[i].x());
+    grid.agent_y.push_back(positions[i].y());
+    bool has_vel = i < velocities.size();
+    grid.agent_vx.push_back(has_vel ? velocities[i].x() : 0.);
+    grid.agent_vy.push_back(has_vel ? velocities[i].y() : 0.);
+  }
+  grid.prev_speed = prev_output.linear.x;
+  grid.prev_ang_vel = prev_output.angular.z;
   grid.ahead_time = predict.ahead_time;
-  grid.ignore_dist_threshold = std::sqrt(predict.ignore_dist_threshold_squared);
   grid.dist_cost_weight = predict.dist_cost;
   grid.away_from_goal_weight = predict.away_from_goal_cost;
   grid.diff_from_prev_weight = predict.diff_from_prev_output_cost;

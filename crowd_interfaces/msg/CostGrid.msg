@@ -25,6 +25,16 @@ float64 goal_x
 float64 goal_y
 uint32 num_agents
 
+# Planner inputs, world frame: estimated agent positions and velocities (one entry
+# per agent) and the previous command, so a plot can draw the scene the grid was
+# computed from.
+float64[] agent_x
+float64[] agent_y
+float64[] agent_vx
+float64[] agent_vy
+float64 prev_speed
+float64 prev_ang_vel
+
 # predict_params the grid was computed with (values from controller_params.yaml
 # or whatever was last pushed with `ros2 param load`).
 float64 ahead_time

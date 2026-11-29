@@ -15,4 +15,6 @@ fi
 # shellcheck disable=SC1091
 source "$WS_DIR/install/setup.bash"
 
+# Qt renders faster and resizes properly under WSLg; override with MPLBACKEND=TkAgg if needed
+export MPLBACKEND="${MPLBACKEND:-QtAgg}"
 exec python3 "$SCRIPT_DIR/plot_costs.py" "$@"

@@ -10,6 +10,8 @@
 #include "crowd_sim/rviz_helper.hpp"
 #include "nav_msgs/msg/odometry.hpp"
 #include "std_srvs/srv/trigger.hpp"
+#include "ros_gz_interfaces/srv/set_entity_pose.hpp"
+#include "ros_gz_interfaces/msg/entity.hpp"
 #include "geometry_msgs/msg/pose.hpp"
 #include <tf2/utils.h>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
@@ -27,6 +29,8 @@ using nav_msgs::msg::Odometry;
 using geometry_msgs::msg::Pose;
 using geometry_msgs::msg::Point;
 using std_srvs::srv::Trigger;
+using ros_gz_interfaces::srv::SetEntityPose;
+using ros_gz_interfaces::msg::Entity;
 using Eigen::Vector3d;
 
 
@@ -36,6 +40,7 @@ public:
     initial_pose_ = get_initial_pose_();
     goal_position_=  get_goal_position_();
     goal_dist_threshold_squared_ = get_goal_dist_threshold_squared_();
+    use_ground_truth_pose_ = get_use_ground_truth_pose_();
 
     EstimationParams est_params = get_estimation_params_();
     SmoothParams smooth_params = get_smooth_params_();
@@ -60,18 +65,41 @@ public:
     // the cost grid, without publishing cmd_vel. Works while Gazebo is paused,
     // which is what plot_costs.py --reload relies on.
     replan_srv_ = create_service<Trigger>("~/replan",
-      [this] (const Trigger::Request::SharedPtr, Trigger::Response::SharedPtr res) {
-        if (!have_plan_inputs_) {
+      [this, smooth_params] (const Trigger::Request::SharedPtr, Trigger::Response::SharedPtr res) {
+        if (prev_agent_vels_.empty()) {
           res->success = false;
           res->message = "no lidar scan processed yet, nothing to replan from";
           return;
         }
-        PlanResult plan = calculate_output(last_agent_pos_, last_agent_vel_, predict_params_,
-          last_lidar_pose_, goal_position_, prev_output_);
+        Pose lidar_pose = use_ground_truth_pose_ ? get_ground_truth_lidar_pose() : get_lidar_pose();
+        PlanResult plan = calculate_output(prev_agent_pos_, smooth_velocities(prev_agent_vels_, smooth_params),
+          predict_params_, lidar_pose, goal_position_, prev_output_);
         publish_cost_grid_(plan.grid);
         res->success = true;
         res->message = "speed " + std::to_string(plan.cmd.linear.x) +
           " m/s, ang vel " + std::to_string(RAD2DEG(plan.cmd.angular.z)) + " deg/s";
+      });
+
+    set_pose_client_ = create_client<SetEntityPose>("/world/crowd_world/set_pose");
+
+    // Put the robot back at its start pose with the original goal:
+    //   ros2 service call /controller/reset std_srvs/srv/Trigger
+    reset_srv_ = create_service<Trigger>("~/reset",
+      [this] (const Trigger::Request::SharedPtr, Trigger::Response::SharedPtr res) {
+        Pose start_pose = read_initial_pose_();
+        if (!teleport_robot_(start_pose)) {
+          res->success = false;
+          res->message = "set_pose service not available; robot not reset";
+          return;
+        }
+        goal_position_ = read_goal_position_();
+        prev_agent_pos_.clear();
+        prev_agent_vels_.clear();
+        last_update_time_ = now();
+        res->success = true;
+        res->message = "robot reset to start pose, goal (" + std::to_string(goal_position_.x()) +
+          ", " + std::to_string(goal_position_.y()) + ")";
+        RCLCPP_INFO(get_logger(), "%s", res->message.c_str());
       });
 
     lidar_pos_pub_ = create_publisher<Marker>("lidar_position", 10);
@@ -80,13 +108,16 @@ public:
 
     odo_sub_ = create_subscription<Odometry>("model/robot/odometry", 10, [this] (const Odometry& odo) {
       odo_pose_ = odo.pose.pose;
-      Pose lidar_pose = get_lidar_pose();
+      Pose lidar_pose = use_ground_truth_pose_? get_ground_truth_lidar_pose() : get_lidar_pose();
       Vector3d lidar_position = Vector3d(lidar_pose.position.x, lidar_pose.position.y, 0.);
       Vector3d lidar_to_goal = lidar_position - Vector3d(goal_position_.x(), goal_position_.y(), 0);
       if (lidar_to_goal.squaredNorm() < goal_dist_threshold_squared_) {
         goal_position_ = reassign_goal_position_(goal_position_);
+        face_goal_();
       }
-      double yaw = tf2::getYaw(odo_pose_.orientation);
+      // Heading of the odometry estimate in the world frame (includes the
+      // re-anchored odometry origin, unlike the raw odo_pose_ yaw).
+      double yaw = tf2::getYaw(get_odo_pose().orientation);
       lidar_pos_pub_->publish(create_marker_cylinder("lidar_position", 0, now(),
         lidar_position, 0.1, 1.5,
         make_color(0.2, 0.9, 0.2, 1.)));
@@ -130,13 +161,25 @@ public:
         double dt = std::clamp((t - last_update_time_).seconds(), 0.0, kMaxDt);
         last_update_time_ = t;
 
-        Pose lidar_pose = get_lidar_pose();
+        Pose lidar_pose = use_ground_truth_pose_ ? get_ground_truth_lidar_pose() : get_lidar_pose();
         lidar_pub_->publish(create_lidar_markers(raw_scan, now(), lidar_pose));
 
         vec2d_list est_agent_pos = estimate_agent_positions(raw_scan, est_params, lidar_pose);
         est_agent_pos_pub_->publish(create_est_position_markers(est_agent_pos, now()));
 
-        vec2d_list est_agent_vel = estimate_velocities(prev_agent_pos_, est_agent_pos, dt, est_params.max_position_dist_diff);
+        vec2d_list est_agent_vel;
+        if (dt <= 0.01) {
+          RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+            "scan arrived with no sim-time advance (dt=0); agent velocities set to zero this cycle");
+          if (!prev_agent_vels_.empty() && prev_agent_vels_.back().size() == est_agent_pos.size())
+            est_agent_vel = prev_agent_vels_.back();
+          else
+            est_agent_vel.assign(est_agent_pos.size(), Vector2d::Zero());
+        }
+        else {
+          est_agent_vel = estimate_velocities(prev_agent_pos_, est_agent_pos, dt,
+            est_params.max_position_dist_diff, est_params.max_agent_speed);
+        }
         prev_agent_vels_.push_back(est_agent_vel);
         vec2d_list smoothed_vel = smooth_velocities(prev_agent_vels_, smooth_params);
         est_agent_vel_pub_->publish(create_velocity_markers(est_agent_pos, smoothed_vel, now()));
@@ -146,22 +189,12 @@ public:
           prev_agent_vels_.erase(prev_agent_vels_.begin());
         }
 
-        ///*
-        last_agent_pos_ = est_agent_pos;
-        last_agent_vel_ = est_agent_vel;
-        last_lidar_pose_ = lidar_pose;
-        have_plan_inputs_ = true;
-        PlanResult plan = calculate_output(est_agent_pos, est_agent_vel, predict_params_, lidar_pose, goal_position_, prev_output_);
+        PlanResult plan = calculate_output(est_agent_pos, smoothed_vel, predict_params_, lidar_pose, goal_position_, prev_output_);
         Twist commanded_output = plan.cmd;
         publish_cost_grid_(plan.grid);
         cmd_vel_pub_->publish(commanded_output);
-        //Twist test_output;
-        //test_output.linear.set__x(1);
-        //test_output.angular.set__z(DEG2RAD(20));
-        //cmd_vel_pub_->publish(test_output);
         cmd_vel_pub_->publish(commanded_output);
         prev_output_ = commanded_output;
-        //*/
       }
     );
   }
@@ -185,6 +218,7 @@ public:
     tf2::fromMsg(get_odo_pose(), t_robot);
     t_lidar.setIdentity();
     t_lidar.setOrigin(tf2::Vector3(kLidarOffsetX, kLidarOffsetY, kLidarOffsetZ));
+
     Pose out;
     tf2::toMsg(t_robot * t_lidar, out);
     return out;
@@ -201,6 +235,8 @@ public:
 private:
   static constexpr double kMaxDt = 0.1; // seconds
   // lidar_frame relative to the model origin (chassis at x=0.1667, lidar 0.3333 above chassis)
+  // model origin height when the wheels rest on the ground (matches build_sdf.py)
+  static constexpr double kSpawnZ = 0.105;
   static constexpr double kLidarOffsetX = 0.1667;
   static constexpr double kLidarOffsetY = 0.0;
   static constexpr double kLidarOffsetZ = 0.1333 + 0.3333;
@@ -212,6 +248,8 @@ private:
   shared_ptr<Publisher<Twist>> cmd_vel_pub_;
   shared_ptr<Publisher<CostGrid>> cost_grid_pub_;
   shared_ptr<rclcpp::Service<Trigger>> replan_srv_;
+  shared_ptr<rclcpp::Client<SetEntityPose>> set_pose_client_;
+  shared_ptr<rclcpp::Service<Trigger>> reset_srv_;
   rclcpp::node_interfaces::PostSetParametersCallbackHandle::SharedPtr param_cb_handle_;
   shared_ptr<Publisher<MarkerArray>> lidar_pub_;
   shared_ptr<Publisher<MarkerArray>> est_agent_pos_pub_;
@@ -230,13 +268,10 @@ private:
   vec2d_list prev_agent_pos_;
   std::vector<vec2d_list> prev_agent_vels_;
   Twist prev_output_;
+  bool use_ground_truth_pose_;
 
   // live planner params + inputs of the last scan, for the replan service
   PredictParams predict_params_;
-  vec2d_list last_agent_pos_;
-  vec2d_list last_agent_vel_;
-  Pose last_lidar_pose_;
-  bool have_plan_inputs_ = false;
 
   void publish_cost_grid_(CostGrid grid) {
     grid.header.stamp = now();
@@ -248,13 +283,16 @@ private:
     declare_parameter("start_x", 0.);
     declare_parameter("start_y", 0.);
     declare_parameter("start_yaw", 0.);
+    return read_initial_pose_();
+  }
+  Pose read_initial_pose_() {
     double start_x = get_parameter("start_x").as_double();
     double start_y = get_parameter("start_y").as_double();
     double start_yaw = get_parameter("start_yaw").as_double();
     Pose initial_pose;
     initial_pose.position.x = start_x;
     initial_pose.position.y = start_y;
-    initial_pose.position.z = 0;
+    initial_pose.position.z = 0.105;
     initial_pose.orientation.x = 0;
     initial_pose.orientation.y = 0;
     initial_pose.orientation.z = std::sin(start_yaw * 0.5);
@@ -264,6 +302,9 @@ private:
   Vector2d get_goal_position_() {
     declare_parameter("goal_x", 0.);
     declare_parameter("goal_y", 0.);
+    return read_goal_position_();
+  }
+  Vector2d read_goal_position_() {
     return Vector2d(
       get_parameter("goal_x").as_double(),
       get_parameter("goal_y").as_double()
@@ -274,17 +315,23 @@ private:
     double dist = get_parameter("goal_dist_threshold").as_double();
     return dist * dist;
   }
+  bool get_use_ground_truth_pose_() {
+    declare_parameter("use_ground_truth_pose", true);
+    return get_parameter("use_ground_truth_pose").as_bool();
+  }
   EstimationParams get_estimation_params_() {
     declare_parameter("est_params.max_dist_diff", 0.2);
     declare_parameter("est_params.agent_width", 0.4);
     declare_parameter("est_params.max_position_dist_diff", 0.2);
+    declare_parameter("est_params.max_agent_speed", 2.0);
     double max_dist_diff = get_parameter("est_params.max_dist_diff").as_double();
     double agent_width = get_parameter("est_params.agent_width").as_double();
     double max_position_dist_diff = get_parameter("est_params.max_position_dist_diff").as_double();
     return EstimationParams{
       .max_lidar_dist_diff = max_dist_diff,
       .agent_width = agent_width,
-      .max_position_dist_diff = max_position_dist_diff
+      .max_position_dist_diff = max_position_dist_diff,
+      .max_agent_speed = get_parameter("est_params.max_agent_speed").as_double()
     };
   }
   SmoothParams get_smooth_params_() {
@@ -297,6 +344,57 @@ private:
   Vector2d reassign_goal_position_(Vector2d old_goal) {
     return Vector2d(-old_goal.x(), old_goal.y());
   }
+
+  // Teleport the robot in Gazebo to new_pose, re-anchor the wheel odometry
+  // so the estimated pose matches, and stop the robot so the planner starts
+  // fresh. Returns false if the set_pose service is unavailable.
+  bool teleport_robot_(Pose new_pose) {
+    if (!set_pose_client_->service_is_ready()) {
+      RCLCPP_WARN(get_logger(), "set_pose service not available; cannot move robot");
+      return false;
+    }
+    // Odometry poses carry z = 0; placing the model there sinks the wheels
+    // into the ground and tilts the lidar. Always teleport to the spawn height.
+    new_pose.position.z = kSpawnZ;
+    auto request = std::make_shared<SetEntityPose::Request>();
+    request->entity.name = "robot";
+    request->entity.type = Entity::MODEL;
+    request->pose = new_pose;
+    set_pose_client_->async_send_request(request,
+      [this] (rclcpp::Client<SetEntityPose>::SharedFuture f) {
+        if (!f.get()->success) {
+          RCLCPP_WARN(get_logger(), "set_pose for robot rejected");
+        }
+      });
+
+    // Wheel odometry does not see the teleport, so re-anchor the odometry
+    // frame: world = initial_pose_ * odo must now equal new_pose.
+    tf2::Transform t_new, t_odo;
+    tf2::fromMsg(new_pose, t_new);
+    tf2::fromMsg(odo_pose_, t_odo);
+    tf2::toMsg(t_new * t_odo.inverse(), initial_pose_);
+
+    Twist stop;
+    cmd_vel_pub_->publish(stop);
+    prev_output_ = stop;
+    return true;
+  }
+
+  // Turn the robot in place to face goal_position_.
+  void face_goal_() {
+    Pose robot_pose = use_ground_truth_pose_ ? get_ground_truth_odo_pose() : get_odo_pose();
+    double yaw = std::atan2(goal_position_.y() - robot_pose.position.y,
+                            goal_position_.x() - robot_pose.position.x);
+    Pose new_pose = robot_pose;
+    new_pose.orientation.x = 0;
+    new_pose.orientation.y = 0;
+    new_pose.orientation.z = std::sin(yaw * 0.5);
+    new_pose.orientation.w = std::cos(yaw * 0.5);
+    if (teleport_robot_(new_pose)) {
+      RCLCPP_INFO(get_logger(), "goal reached; new goal (%.2f, %.2f), robot turned to yaw %.1f deg",
+        goal_position_.x(), goal_position_.y(), RAD2DEG(yaw));
+    }
+  }
   void declare_predict_params_() {
     declare_parameter("predict_params.ahead_time", 0.5);
     declare_parameter("predict_params.time_resolution", 0.5);
@@ -306,15 +404,15 @@ private:
     declare_parameter("predict_params.speed_resolution", 0.5);
     declare_parameter("predict_params.max_angular_vel_deg", 0.5);
     declare_parameter("predict_params.angular_vel_resolution_deg", 0.5);
-    declare_parameter("predict_params.ignore_dist_threshold", 2.);
+    declare_parameter("predict_params.min_valid_dist", 0.65);
     declare_parameter("predict_params.dist_cost", 1.);
+    declare_parameter("predict_params.dist_cost_guassian_b", 1.);
     declare_parameter("predict_params.away_from_goal_cost", 0.5);
     declare_parameter("predict_params.diff_from_prev_output_cost", 0.5);
     declare_parameter("predict_params.diff_from_preferred_speed_cost", 0.5);
   }
   // Reads the current parameter values; safe to call after any parameter update.
   PredictParams read_predict_params_() {
-    double ignore_dist_threshold = get_parameter("predict_params.ignore_dist_threshold").as_double();
     return PredictParams{
       .ahead_time = get_parameter("predict_params.ahead_time").as_double(),
       .time_resolution = get_parameter("predict_params.time_resolution").as_double(),
@@ -324,8 +422,9 @@ private:
       .speed_resolution = get_parameter("predict_params.speed_resolution").as_double(),
       .max_angular_vel = DEG2RAD(get_parameter("predict_params.max_angular_vel_deg").as_double()),
       .angular_vel_resolution = DEG2RAD(get_parameter("predict_params.angular_vel_resolution_deg").as_double()),
-      .ignore_dist_threshold_squared = ignore_dist_threshold * ignore_dist_threshold,
+      .min_valid_dist = get_parameter("predict_params.min_valid_dist").as_double(),
       .dist_cost = get_parameter("predict_params.dist_cost").as_double(),
+      .dist_cost_guassian_b = get_parameter("predict_params.dist_cost_guassian_b").as_double(),
       .away_from_goal_cost = get_parameter("predict_params.away_from_goal_cost").as_double(),
       .diff_from_prev_output_cost = get_parameter("predict_params.diff_from_prev_output_cost").as_double(),
       .diff_from_preferred_speed_cost = get_parameter("predict_params.diff_from_preferred_speed_cost").as_double()

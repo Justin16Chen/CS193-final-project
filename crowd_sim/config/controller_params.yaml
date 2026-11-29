@@ -1,16 +1,18 @@
 controller:
   ros__parameters:
-    start_x: -5.5
+    start_x: -6.5
     start_y: 0.
     start_yaw: 0.
-    goal_x: 5.5
-    goal_y: 1.
-    goal_dist_threshold: 0.5
+    goal_x: 6.5
+    goal_y: 0.
+    goal_dist_threshold: 1.
+    use_ground_truth_pose: True
 
     est_params:
       max_dist_diff: 3.5
       agent_width: 0.4
       max_position_dist_diff: 0.15
+      max_agent_speed: 2.5
 
     smooth_params:
       # number of past velocity estimates kept for smoothing
@@ -19,16 +21,19 @@ controller:
       weights: [0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.1, 0.1, 0.1, 0.15, 0.15]
 
     predict_params:
-      ahead_time: 0.5
+      ahead_time: 1.2
       time_resolution: 0.1
-      min_speed: 0.1
-      max_speed: 1.9
+      min_speed: 1.5
+      max_speed: 2.5
       preferred_speed: 1.6
       speed_resolution: 0.1
       max_angular_vel_deg: 40.
       angular_vel_resolution_deg: 2.
-      ignore_dist_threshold: 20.
-      dist_cost: 4.
-      away_from_goal_cost: 1.75
-      diff_from_prev_output_cost: 0.00
-      diff_from_preferred_speed_cost: 0.075
+      # a path that brings the robot within min_valid_dist of any agent is too close
+      min_valid_dist: 0.5
+      # per-agent cost = dist_cost * exp(-d^2 / (2 * dist_cost_guassian_b^2))
+      dist_cost: 18.
+      dist_cost_guassian_b: 1.3
+      away_from_goal_cost: 1.
+      diff_from_prev_output_cost: 0.05
+      diff_from_preferred_speed_cost: 0.5

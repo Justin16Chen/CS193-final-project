@@ -66,17 +66,17 @@ Visualization Manager:
         Value: /people_markers
       Value: true
     - Class: rviz_default_plugins/MarkerArray
-      Enabled: false
+      Enabled: true
       Name: MarkerArray
       Namespaces:
-        {}
+        goals: true
       Topic:
         Depth: 5
         Durability Policy: Volatile
         History Policy: Keep Last
         Reliability Policy: Reliable
         Value: /arrow_markers
-      Value: false
+      Value: true
     - Class: rviz_default_plugins/MarkerArray
       Enabled: false
       Name: MarkerArray
@@ -117,7 +117,7 @@ Visualization Manager:
       Enabled: true
       Name: Marker
       Namespaces:
-        {}
+        lidar_position: true
       Topic:
         Depth: 5
         Durability Policy: Volatile
@@ -130,7 +130,7 @@ Visualization Manager:
       Enabled: true
       Name: Marker
       Namespaces:
-        {}
+        goal_position: true
       Topic:
         Depth: 5
         Durability Policy: Volatile
@@ -143,7 +143,7 @@ Visualization Manager:
       Enabled: true
       Name: Marker
       Namespaces:
-        {}
+        robot_heading: true
       Topic:
         Depth: 5
         Durability Policy: Volatile
@@ -156,7 +156,7 @@ Visualization Manager:
       Enabled: true
       Name: Marker
       Namespaces:
-        {}
+        ground_truth_lidar_position: true
       Topic:
         Depth: 5
         Durability Policy: Volatile
@@ -169,7 +169,7 @@ Visualization Manager:
       Enabled: true
       Name: Marker
       Namespaces:
-        {}
+        ground_truth_robot_heading: true
       Topic:
         Depth: 5
         Durability Policy: Volatile
@@ -224,25 +224,25 @@ Visualization Manager:
   Views:
     Current:
       Class: rviz_default_plugins/Orbit
-      Distance: 13.780356407165527
+      Distance: 25.297182083129883
       Enable Stereo Rendering:
         Stereo Eye Separation: 0.05999999865889549
         Stereo Focal Distance: 1
         Swap Stereo Eyes: false
         Value: false
       Focal Point:
-        X: 0
-        Y: 0
-        Z: 0
+        X: 2.1667957305908203
+        Y: 0.00859838631004095
+        Z: 0.18647922575473785
       Focal Shape Fixed Size: true
       Focal Shape Size: 0.05000000074505806
       Invert Z Axis: false
       Name: Current View
       Near Clip Distance: 0.009999999776482582
-      Pitch: 1.1003979444503784
+      Pitch: 1.4197962284088135
       Target Frame: <Fixed Frame>
       Value: Orbit (rviz)
-      Yaw: 3.07539701461792
+      Yaw: 3.0053961277008057
     Saved: ~
 Window Geometry:
   Displays:
@@ -260,5 +260,5 @@ Window Geometry:
   Views:
     collapsed: false
   Width: 1908
-  X: 1449
-  Y: 41
+  X: 1770
+  Y: 239

@@ -14,8 +14,6 @@ using geometry_msgs::msg::Twist;
 using geometry_msgs::msg::Pose;
 using crowd_interfaces::msg::CostGrid;
 
-vec2d_list estimate_velocities(vec2d_list old_positions,
-  vec2d_list new_positions, double dt, double d_max = 0.5);
 
 
 struct SmoothParams {

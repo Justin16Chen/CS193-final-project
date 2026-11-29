@@ -1,29 +1,38 @@
 #!/usr/bin/env python3
-"""Snapshot the planner's cost grid as a PNG (and a window) for tuning controller_params.yaml.
+"""Plot the planner's cost grid for tuning controller_params.yaml.
 
-Workflow:
+Modes
+  plot_costs.py              one grid: save a PNG to crowd_sim/tuning/ and open it
+  plot_costs.py --video      live window that follows the planner; press 's' to save a PNG
+  plot_costs.py --reload     push predict_params.* from the yaml to the running controller,
+                             ask it to re-plan from its last scan, then plot (combines with --video)
+
+Workflow for a paused sim
   1. run the sim and drive into a situation worth looking at
   2. pause Gazebo (the controller stops planning, so its last grid is the paused instant)
-  3. from a terminal with the workspace sourced:
-       python3 scripts/plot_costs.py
-  4. edit predict_params in controller_params.yaml and run again with --reload:
-       python3 scripts/plot_costs.py --reload
-     This pushes predict_params.* from the yaml to the running controller, asks it
-     to re-plan from the inputs of its last scan (the paused instant), and plots
-     the new grid. The live planner uses the same parameters once you resume.
+  3. plot_costs.py, look, edit predict_params in controller_params.yaml
+  4. plot_costs.py --reload, repeat. The live planner uses the pushed parameters once you resume.
+
+Panels: the five cost components (speed x angular velocity), two slices of the total
+through the chosen cell, and a top-down map of the scene the grid was computed from:
+kart and heading, chosen path over the horizon, goal, estimated agents with their
+velocity arrows and constant-velocity predicted paths. The map is centred on the kart
+and world-aligned (x right, y up), so agent headings read the same as in Gazebo.
 
 The controller publishes crowd_interfaces/CostGrid on /cost_grid with transient-local
 QoS, depth 1, so a late-joining subscriber still receives the most recent grid.
-Images go to crowd_sim/tuning/, named by sim time (plus wall-clock time for --reload runs).
 """
 import argparse
 import os
+import signal
 import sys
 import time
 
 import numpy as np
 import matplotlib
 import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
+from matplotlib.patches import Circle, FancyArrowPatch
 
 import yaml
 import rclpy
@@ -39,6 +48,8 @@ DEFAULT_OUT_DIR = os.path.normpath(os.path.join(SCRIPT_DIR, "..", "crowd_sim", "
 DEFAULT_PARAMS = os.path.normpath(os.path.join(SCRIPT_DIR, "..", "crowd_sim", "config", "controller_params.yaml"))
 CONTROLLER = "/controller"
 PARAM_PREFIX = "predict_params."
+AGENT_RADIUS = 0.2      # matches person_radius in crowd_params.yaml
+KART_HALF_LEN = 0.33    # chassis is 0.667 x 0.333
 
 COMPONENTS = [
     ("total", "total"),
@@ -48,11 +59,12 @@ COMPONENTS = [
     ("diff_from_preferred", "diff_from_preferred_speed_cost"),
 ]
 
-
 GRID_QOS = QoSProfile(depth=1,
                       reliability=ReliabilityPolicy.RELIABLE,
                       durability=DurabilityPolicy.TRANSIENT_LOCAL)
 
+
+# ----------------------------------------------------------------------------- ROS side
 
 def load_predict_params(yaml_path):
     """predict_params.* from controller_params.yaml as rclpy Parameters."""
@@ -75,150 +87,489 @@ def call(node, client, request, what, timeout_s):
     return future.result()
 
 
-def fetch_grid(timeout_s, reload_yaml=None):
-    """Return the latest CostGrid, or None on timeout.
+class GridSource:
+    """One node + one subscription that lasts for the whole run (one-shot or live)."""
 
-    With reload_yaml, first push predict_params.* to the controller and call its
-    replan service, then wait for a grid published *after* that call. The topic is
-    transient-local, so the previously cached grid arrives immediately on
-    subscribing; it is drained before replanning so a stale grid is never plotted.
-    """
-    node = Node("plot_costs")
-    got = []
-    node.create_subscription(CostGrid, "cost_grid", got.append, GRID_QOS)
-    deadline = time.monotonic() + timeout_s
+    def __init__(self):
+        self.node = Node("plot_costs")
+        self.inbox = []
+        self.node.create_subscription(CostGrid, "cost_grid", self.inbox.append, GRID_QOS)
 
-    if reload_yaml:
-        t_end = time.monotonic() + 0.5   # drain whatever is cached
+    def drain(self, seconds):
+        t_end = time.monotonic() + seconds
         while time.monotonic() < t_end:
-            rclpy.spin_once(node, timeout_sec=0.05)
-        got.clear()
+            rclpy.spin_once(self.node, timeout_sec=0.05)
+        self.inbox.clear()
 
-        params = load_predict_params(reload_yaml)
-        set_cli = node.create_client(SetParameters, CONTROLLER + "/set_parameters")
+    def reload(self, yaml_path, timeout_s):
+        """Push predict_params.* to the controller and ask it to replan from its last scan."""
+        self.drain(0.5)  # the cached (stale) grid arrives on subscribe; never plot it as the reload result
+        params = load_predict_params(yaml_path)
+        set_cli = self.node.create_client(SetParameters, CONTROLLER + "/set_parameters")
         req = SetParameters.Request(parameters=[p.to_parameter_msg() for p in params])
-        res = call(node, set_cli, req, "set_parameters", timeout_s)
+        res = call(self.node, set_cli, req, "set_parameters", timeout_s)
         failed = [p.name for p, r in zip(params, res.results) if not r.successful]
         if failed:
             raise SystemExit("controller rejected parameters: " + ", ".join(failed))
         print(f"pushed {len(params)} predict_params to {CONTROLLER}")
-
-        replan_cli = node.create_client(Trigger, CONTROLLER + "/replan")
-        res = call(node, replan_cli, Trigger.Request(), "replan", timeout_s)
+        replan_cli = self.node.create_client(Trigger, CONTROLLER + "/replan")
+        res = call(self.node, replan_cli, Trigger.Request(), "replan", timeout_s)
         if not res.success:
             raise SystemExit(f"replan failed: {res.message}")
         print(f"replanned: {res.message}")
 
-    while not got and time.monotonic() < deadline:
-        rclpy.spin_once(node, timeout_sec=0.1)
-    node.destroy_node()
-    return got[-1] if got else None
+    def wait(self, timeout_s):
+        """Block until a grid arrives; returns it or None."""
+        deadline = time.monotonic() + timeout_s
+        while not self.inbox and time.monotonic() < deadline:
+            rclpy.spin_once(self.node, timeout_sec=0.1)
+        return self.latest()
+
+    def poll(self):
+        """Non-blocking: process pending callbacks, return the newest grid or None."""
+        for _ in range(50):
+            before = len(self.inbox)
+            rclpy.spin_once(self.node, timeout_sec=0.0)
+            if len(self.inbox) == before:
+                break
+        return self.latest()
+
+    def latest(self):
+        if not self.inbox:
+            return None
+        msg = self.inbox[-1]
+        self.inbox.clear()   # only ever draw the newest; a backlog would lag the display
+        return msg
+
+    def close(self):
+        self.node.destroy_node()
 
 
-def as_grid(values, n_speeds, n_ang):
-    return np.asarray(values, dtype=float).reshape(n_speeds, n_ang)
+# ----------------------------------------------------------------------------- geometry
 
-
-def plot(msg, out_path, surface):
-    speeds = np.asarray(msg.speeds)
-    ang_deg = np.degrees(np.asarray(msg.ang_vels))
-    n_s, n_a = len(speeds), len(ang_deg)
-    best = (msg.best_speed_idx, msg.best_ang_vel_idx)
-    sim_t = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
-
-    # pixel edges so each cell is centred on its (ang_vel, speed) value
-    def edges(v):
-        step = v[1] - v[0] if len(v) > 1 else 1.0
-        return np.concatenate([v - step / 2, [v[-1] + step / 2]])
-    extent = [edges(ang_deg)[0], edges(ang_deg)[-1], edges(speeds)[0], edges(speeds)[-1]]
-
-    fig, axes = plt.subplots(2, 3, figsize=(17, 9), constrained_layout=True)
-    axes = axes.ravel()
-    for ax, (field, label) in zip(axes, COMPONENTS):
-        g = as_grid(getattr(msg, field), n_s, n_a)
-        im = ax.imshow(g, origin="lower", aspect="auto", extent=extent, cmap="viridis")
-        fig.colorbar(im, ax=ax, shrink=0.85)
-        ax.plot(ang_deg[best[1]], speeds[best[0]], marker="*", color="red",
-                markersize=14, markeredgecolor="white")
-        ax.set_title(f"{label}  (min {g.min():.3g}, max {g.max():.3g})")
-        ax.set_xlabel("angular velocity [deg/s]")
-        ax.set_ylabel("speed [m/s]")
-
-    # last panel: optional 3D surface of the total, else a slice through the chosen row/col
-    ax = axes[-1]
-    total = as_grid(msg.total, n_s, n_a)
-    if surface:
-        ax.remove()
-        ax = fig.add_subplot(2, 3, 6, projection="3d")
-        A, S = np.meshgrid(ang_deg, speeds)
-        ax.plot_surface(A, S, total, cmap="viridis", linewidth=0, antialiased=True)
-        ax.set_xlabel("ang vel [deg/s]")
-        ax.set_ylabel("speed [m/s]")
-        ax.set_zlabel("total cost")
-        ax.set_title("total (surface)")
+def arc_points(x, y, yaw, speed, ang_vel, horizon, n=40):
+    """Points along the constant-curvature path the planner assumes (same formula as
+    get_future_robot_position in planning_math.cpp)."""
+    t = np.linspace(0.0, horizon, n)
+    if abs(ang_vel) < 1e-5:
+        lx, ly = speed * t, np.zeros_like(t)
     else:
-        ax.plot(ang_deg, total[best[0], :], label=f"total @ speed={speeds[best[0]]:.2f}")
-        ax.set_xlabel("angular velocity [deg/s]")
-        ax.set_ylabel("total cost")
-        ax2 = ax.twiny()
-        ax2.plot(speeds, total[:, best[1]], color="tab:orange",
-                 label=f"total @ ang_vel={ang_deg[best[1]]:.1f} deg/s")
-        ax2.set_xlabel("speed [m/s]")
-        h1, l1 = ax.get_legend_handles_labels()
-        h2, l2 = ax2.get_legend_handles_labels()
-        ax.legend(h1 + h2, l1 + l2, loc="upper right")
-        ax.set_title("slices through the chosen cell")
+        r = speed / ang_vel
+        th = ang_vel * t
+        lx, ly = r * np.sin(th), r * (1 - np.cos(th))
+    c, s = np.cos(yaw), np.sin(yaw)
+    return x + c * lx - s * ly, y + s * lx + c * ly
 
-    fig.suptitle(
-        f"sim t = {sim_t:.3f} s   |   robot ({msg.robot_x:.2f}, {msg.robot_y:.2f}) "
-        f"yaw {np.degrees(msg.robot_yaw):.1f} deg   |   goal ({msg.goal_x:.2f}, {msg.goal_y:.2f})   |   "
-        f"{msg.num_agents} agents   |   chosen: speed {speeds[best[0]]:.2f} m/s, "
-        f"ang vel {ang_deg[best[1]]:.1f} deg/s\n"
-        f"weights: dist {msg.dist_cost_weight:g}   away_from_goal {msg.away_from_goal_weight:g}   "
-        f"diff_from_prev {msg.diff_from_prev_weight:g}   diff_from_preferred {msg.diff_from_preferred_weight:g}"
-        f"   |   ahead {msg.ahead_time:g} s   ignore_dist {msg.ignore_dist_threshold:g} m",
-        fontsize=11)
-    fig.savefig(out_path, dpi=130)
-    return fig
+
+def sim_time(msg):
+    return msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+
+
+def cell_edges(v):
+    step = v[1] - v[0] if len(v) > 1 else 1.0
+    return np.concatenate([v - step / 2, [v[-1] + step / 2]])
+
+
+class StickyRange:
+    """A (lo, hi) display range that only changes when the data leaves it or shrinks
+    well inside it. Keeping it fixed between changes is what lets live mode blit
+    instead of re-laying-out colorbars and tick labels every frame."""
+
+    def __init__(self, pad=0.3, shrink=0.25):
+        self.lo = self.hi = None
+        self.pad = pad          # extra room added around the data when the range is reset
+        self.shrink = shrink    # reset when the data occupies less than this fraction of the range
+
+    def fit(self, lo, hi):
+        """Returns True if the range changed."""
+        if hi - lo < 1e-12:
+            lo, hi = lo - 0.1, hi + 0.1
+        if self.lo is None or lo < self.lo or hi > self.hi or (hi - lo) < self.shrink * (self.hi - self.lo):
+            span = hi - lo
+            self.lo, self.hi = lo - self.pad * span, hi + self.pad * span
+            return True
+        return False
+
+
+# ----------------------------------------------------------------------------- figure
+
+class CostFigure:
+    """Builds the figure once and updates artists in place for each new grid.
+
+    live=False: constrained layout, every update is followed by a normal full draw.
+    live=True:  after the first full draw the static parts (axes, ticks, colorbars,
+                legends) are cached and each frame restores them and draws only the
+                dynamic artists (blitting). A full draw happens again only when a
+                color scale or slice range moves, the grid shape changes, or the
+                window is resized.
+    """
+
+    def __init__(self, map_range, live=False):
+        self.map_range = map_range
+        self.live = live
+        self.fig = plt.figure(figsize=(21, 9), constrained_layout=True)
+        self.shape = None
+        self.images, self.stars, self.titles, self.ranges = {}, {}, {}, {}
+        self.slice_range = StickyRange()
+        self.background = None
+        self.need_full = True
+        if live:
+            self.fig.canvas.mpl_connect("resize_event", lambda e: self._invalidate())
+
+    def _invalidate(self):
+        self.need_full = True
+
+    # -- layout -------------------------------------------------------------
+    def _build(self, msg):
+        self.fig.clf()
+        gs = self.fig.add_gridspec(2, 4, width_ratios=[1, 1, 1, 1.15])
+        speeds = np.asarray(msg.speeds)
+        ang_deg = np.degrees(np.asarray(msg.ang_vels))
+        n_s, n_a = len(speeds), len(ang_deg)
+        extent = [cell_edges(ang_deg)[0], cell_edges(ang_deg)[-1],
+                  cell_edges(speeds)[0], cell_edges(speeds)[-1]]
+
+        slots = [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1)]
+        for (r, c), (field, label) in zip(slots, COMPONENTS):
+            ax = self.fig.add_subplot(gs[r, c])
+            im = ax.imshow(np.zeros((n_s, n_a)), origin="lower", aspect="auto",
+                           extent=extent, cmap="viridis", animated=self.live)
+            self.fig.colorbar(im, ax=ax, shrink=0.85)
+            (star,) = ax.plot([], [], marker="*", color="red", markersize=14,
+                              markeredgecolor="white", linestyle="none", animated=self.live)
+            ax.set_xlabel("angular velocity [deg/s]")
+            ax.set_ylabel("speed [m/s]")
+            self.images[field] = im
+            self.stars[field] = star
+            self.titles[field] = ax.set_title(label)
+            self.titles[field].set_animated(self.live)
+            self.ranges[field] = StickyRange()
+
+        # slices through the chosen cell
+        self.ax_slice = self.fig.add_subplot(gs[1, 2])
+        (self.slice_w,) = self.ax_slice.plot([], [], animated=self.live)
+        self.ax_slice.set_xlabel("angular velocity [deg/s]")
+        self.ax_slice.set_ylabel("total cost")
+        self.ax_slice.set_xlim(extent[0], extent[1])
+        self.ax_slice2 = self.ax_slice.twiny()
+        (self.slice_v,) = self.ax_slice2.plot([], [], color="tab:orange", animated=self.live)
+        self.ax_slice2.set_xlabel("speed [m/s]")
+        self.ax_slice2.set_xlim(extent[2], extent[3])
+        self.ax_slice.set_title("slices through the chosen cell")
+        self.slice_legend = self.ax_slice.legend([self.slice_w, self.slice_v], ["", ""], loc="upper right")
+        self.slice_legend.set_animated(self.live)
+
+        # top-down map, spans both rows, kart-centred so its limits never change
+        R = self.map_range
+        self.ax_map = self.fig.add_subplot(gs[:, 3])
+        self.ax_map.set_aspect("equal")
+        self.ax_map.grid(True, alpha=0.3)
+        self.ax_map.set_xlim(-R, R)
+        self.ax_map.set_ylim(-R, R)
+        self.ax_map.set_xlabel("x relative to kart [m]  (world axes)")
+        self.ax_map.set_ylabel("y relative to kart [m]")
+        handles = [
+            Line2D([], [], color="tab:green", lw=2.5, label="chosen path (horizon)"),
+            Line2D([], [], color="grey", lw=1.5, ls=":", label="previous command"),
+            Line2D([], [], color="tab:red", ls="--", lw=1, label="agent predicted path"),
+            Line2D([], [], color="darkred", lw=1.5, label="agent velocity (1 s)"),
+            Line2D([], [], marker="X", color="tab:purple", ls="none", ms=10, label="goal"),
+        ]
+        self.ax_map.legend(handles=handles, loc="upper left", fontsize=8)
+        self.map_title = self.ax_map.set_title("scene")
+        self.map_title.set_animated(self.live)
+        self.map_artists = []
+
+        self.suptitle = self.fig.suptitle("", fontsize=11)
+        self.suptitle.set_animated(self.live)
+        self.shape = (n_s, n_a)
+        self.speeds, self.ang_deg = speeds, ang_deg
+        self.need_full = True
+
+    # -- per-message update -------------------------------------------------
+    def update(self, msg):
+        n_s, n_a = len(msg.speeds), len(msg.ang_vels)
+        if self.shape != (n_s, n_a):
+            self._build(msg)
+        speeds, ang_deg = self.speeds, self.ang_deg
+        bs, ba = msg.best_speed_idx, msg.best_ang_vel_idx
+
+        for field, label in COMPONENTS:
+            g = np.asarray(getattr(msg, field), dtype=float).reshape(n_s, n_a)
+            im = self.images[field]
+            im.set_data(g)
+            lo, hi = float(g.min()), float(g.max())
+            rng = self.ranges[field]
+            if self.live:
+                if rng.fit(lo, hi):
+                    im.set_clim(rng.lo, rng.hi)
+                    self.need_full = True
+            elif hi - lo < 1e-12:
+                im.set_clim(lo - 0.1, hi + 0.1)   # flat panel: keep a sane color scale
+            else:
+                im.set_clim(lo, hi)
+            self.stars[field].set_data([ang_deg[ba]], [speeds[bs]])
+            self.titles[field].set_text(f"{label}  (min {lo:.3g}, max {hi:.3g})")
+
+        total = np.asarray(msg.total, dtype=float).reshape(n_s, n_a)
+        row, col = total[bs, :], total[:, ba]
+        self.slice_w.set_data(ang_deg, row)
+        self.slice_v.set_data(speeds, col)
+        lo, hi = float(min(row.min(), col.min())), float(max(row.max(), col.max()))
+        if self.live:
+            if self.slice_range.fit(lo, hi):
+                self.ax_slice.set_ylim(self.slice_range.lo, self.slice_range.hi)
+                self.need_full = True
+        else:
+            span = max(hi - lo, 1e-6)
+            self.ax_slice.set_ylim(lo - 0.05 * span, hi + 0.05 * span)
+        texts = self.slice_legend.get_texts()
+        texts[0].set_text(f"total @ speed={speeds[bs]:.2f}")
+        texts[1].set_text(f"total @ ang_vel={ang_deg[ba]:.1f} deg/s")
+
+        self._draw_map(msg)
+
+        self.suptitle.set_text(
+            f"sim t = {sim_time(msg):.3f} s   |   robot ({msg.robot_x:.2f}, {msg.robot_y:.2f}) "
+            f"yaw {np.degrees(msg.robot_yaw):.1f} deg   |   goal ({msg.goal_x:.2f}, {msg.goal_y:.2f})   |   "
+            f"{msg.num_agents} agents   |   chosen: speed {speeds[bs]:.2f} m/s, "
+            f"ang vel {ang_deg[ba]:.1f} deg/s   |   prev: {msg.prev_speed:.2f} m/s, "
+            f"{np.degrees(msg.prev_ang_vel):.1f} deg/s\n"
+            f"weights: dist {msg.dist_cost_weight:g}   away_from_goal {msg.away_from_goal_weight:g}   "
+            f"diff_from_prev {msg.diff_from_prev_weight:g}   diff_from_preferred {msg.diff_from_preferred_weight:g}"
+            f"   |   ahead {msg.ahead_time:g} s   ignore_dist {msg.ignore_dist_threshold:g} m")
+
+    def _draw_map(self, msg):
+        ax = self.ax_map
+        for a in self.map_artists:
+            a.remove()
+        self.map_artists = []
+
+        def add(artist):
+            artist.set_animated(self.live)
+            self.map_artists.append(artist)
+            return artist
+
+        def line(x, y, **kw):
+            (ln,) = ax.plot(x, y, **kw)
+            return add(ln)
+
+        def arrow(x0, y0, x1, y1, color, lw):
+            return add(ax.add_patch(FancyArrowPatch((x0, y0), (x1, y1), arrowstyle="->",
+                                                    mutation_scale=12, color=color, lw=lw)))
+
+        rx, ry, yaw = msg.robot_x, msg.robot_y, msg.robot_yaw
+        T = msg.ahead_time
+        speeds = np.asarray(msg.speeds)
+        ang = np.asarray(msg.ang_vels)
+        v_best, w_best = speeds[msg.best_speed_idx], ang[msg.best_ang_vel_idx]
+
+        # agents (kart-relative coordinates): body, 1 s velocity arrow, predicted path over the horizon
+        ax_, ay_ = np.asarray(msg.agent_x) - rx, np.asarray(msg.agent_y) - ry
+        vx, vy = np.asarray(msg.agent_vx), np.asarray(msg.agent_vy)
+        for i in range(len(ax_)):
+            px, py = ax_[i], ay_[i]
+            add(ax.add_patch(Circle((px, py), AGENT_RADIUS, color="tab:red", alpha=0.6)))
+            line([px, px + vx[i] * T], [py, py + vy[i] * T], color="tab:red", linestyle="--", linewidth=1)
+            line([px + vx[i] * T], [py + vy[i] * T], marker="o", markersize=4, color="tab:red",
+                 alpha=0.5, linestyle="none")
+            speed = float(np.hypot(vx[i], vy[i]))
+            if speed > 1e-3:
+                arrow(px, py, px + vx[i], py + vy[i], "darkred", 1.5)
+                add(ax.text(px + 0.25, py + 0.25, f"{speed:.1f} m/s", fontsize=8, color="darkred"))
+
+        # previous command path (grey) and chosen path (green) over the horizon
+        if msg.prev_speed > 1e-3:
+            x, y = arc_points(0.0, 0.0, yaw, msg.prev_speed, msg.prev_ang_vel, T)
+            line(x, y, color="grey", linewidth=1.5, linestyle=":")
+        x, y = arc_points(0.0, 0.0, yaw, v_best, w_best, T)
+        line(x, y, color="tab:green", linewidth=2.5)
+        line([x[-1]], [y[-1]], marker="o", color="tab:green", markersize=5, linestyle="none")
+
+        # kart body and heading
+        c, s = np.cos(yaw), np.sin(yaw)
+        add(ax.add_patch(Circle((0, 0), KART_HALF_LEN, color="tab:blue", alpha=0.35)))
+        arrow(0, 0, 0.8 * c, 0.8 * s, "tab:blue", 2)
+
+        # goal: marker if inside the view; the dashed bearing line always points at it
+        gx, gy = msg.goal_x - rx, msg.goal_y - ry
+        R = self.map_range
+        line([0, gx], [0, gy], color="tab:purple", lw=0.8, linestyle="--", alpha=0.6)
+        if abs(gx) <= R and abs(gy) <= R:
+            line([gx], [gy], marker="X", markersize=12, color="tab:purple", linestyle="none")
+        gd = float(np.hypot(gx, gy))
+        bearing = np.degrees((np.arctan2(gy, gx) - yaw + np.pi) % (2 * np.pi) - np.pi)
+        self.map_title.set_text(f"scene   |   goal {gd:.1f} m away, {bearing:+.0f} deg from heading")
+
+    # -- drawing ------------------------------------------------------------
+    def _dynamic_artists(self):
+        yield from self.images.values()
+        yield from self.stars.values()
+        yield from self.titles.values()
+        yield self.slice_w
+        yield self.slice_v
+        yield self.slice_legend
+        yield from self.map_artists
+        yield self.map_title
+        yield self.suptitle
+
+    def render(self):
+        """Put the current state on screen. Live mode blits unless a full draw is due."""
+        canvas = self.fig.canvas
+        if not self.live or self.need_full or self.background is None:
+            canvas.draw()
+            if self.live:
+                # the first full draw fixes the layout; later ones (range changes,
+                # resizes) skip the expensive constrained-layout solve
+                if self.fig.get_layout_engine() is not None:
+                    self.fig.set_layout_engine("none")
+                self.background = canvas.copy_from_bbox(self.fig.bbox)
+                self.need_full = False
+                # a full draw skips animated artists; paint them on top now
+                for a in self._dynamic_artists():
+                    self.fig.draw_artist(a)
+                canvas.blit(self.fig.bbox)
+            canvas.flush_events()
+            return
+        canvas.restore_region(self.background)
+        for a in self._dynamic_artists():
+            self.fig.draw_artist(a)
+        canvas.blit(self.fig.bbox)
+        canvas.flush_events()
+
+    # -- output -------------------------------------------------------------
+    def save(self, path):
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        # animated artists are skipped by a normal draw; savefig needs them visible
+        for a in self._dynamic_artists():
+            a.set_animated(False)
+        self.fig.savefig(path, dpi=110)
+        for a in self._dynamic_artists():
+            a.set_animated(self.live)
+        self.need_full = True
+        return path
+
+
+def default_out_path(msg, reload_mode):
+    # several --reload or snapshot saves can happen at the same paused sim time
+    suffix = time.strftime("_%H%M%S") if reload_mode else ""
+    return os.path.join(DEFAULT_OUT_DIR, f"cost_grid_{sim_time(msg):09.3f}s{suffix}.png")
+
+
+# ----------------------------------------------------------------------------- modes
+
+def run_once(src, args):
+    msg = src.wait(args.timeout)
+    if msg is None:
+        print(f"no CostGrid received on /cost_grid within {args.timeout:.0f}s. "
+              "Is the controller running, and has it processed at least one lidar scan?", file=sys.stderr)
+        return 1
+    figure = CostFigure(args.map_range)
+    figure.update(msg)
+    out_path = args.output or default_out_path(msg, bool(args.reload))
+    print(figure.save(out_path))
+    if not args.no_show:
+        figure.fig.canvas.manager.set_window_title(os.path.basename(out_path))
+        plt.show()
+    plt.close(figure.fig)
+    return 0
+
+
+def run_video(src, args):
+    figure = CostFigure(args.map_range, live=True)
+    figure.fig.canvas.manager.set_window_title("cost grid (live)  -  press 's' to save a snapshot")
+    state = {"msg": None, "frames": 0, "t0": time.monotonic(),
+             "ticks": 0, "t_update": 0.0, "t_render": 0.0, "full_draws": 0}
+
+    # Ctrl-C / SIGTERM: the GUI event loop would otherwise swallow the signal and
+    # keep running; closing the figure makes plt.show() return and we exit cleanly.
+    def on_signal(signum, frame):
+        plt.close(figure.fig)
+        raise KeyboardInterrupt
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, on_signal)
+
+    first = src.wait(args.timeout)
+    if first is not None:
+        figure.update(first)
+        state["msg"] = first
+    else:
+        print("waiting for the first grid...", file=sys.stderr)
+
+    def on_timer():
+        if not rclpy.ok():
+            return
+        state["ticks"] += 1
+        msg = src.poll()
+        if msg is not None:
+            t0 = time.monotonic()
+            figure.update(msg)
+            t1 = time.monotonic()
+            full = figure.need_full or figure.background is None
+            figure.render()
+            t2 = time.monotonic()
+            state["msg"] = msg
+            state["frames"] += 1
+            state["t_update"] += t1 - t0
+            state["t_render"] += t2 - t1
+            state["full_draws"] += int(full)
+
+    def on_key(event):
+        if event.key == "s" and state["msg"] is not None:
+            path = args.output or default_out_path(state["msg"], True)
+            print("saved", figure.save(path))
+
+    timer = figure.fig.canvas.new_timer(interval=int(1000 / args.fps))
+    timer.add_callback(on_timer)
+    timer.start()
+    figure.fig.canvas.mpl_connect("key_press_event", on_key)
+
+    try:
+        plt.show()   # until the window is closed
+    except KeyboardInterrupt:
+        pass
+    finally:
+        timer.stop()
+        timer.remove_callback(on_timer)
+        plt.close("all")
+    dt = time.monotonic() - state["t0"]
+    n = max(state["frames"], 1)
+    print(f"{state['frames']} frames in {dt:.1f} s ({state['frames'] / max(dt, 1e-6):.1f} fps); "
+          f"timer ticks {state['ticks']}, full draws {state['full_draws']}, "
+          f"mean update {1000 * state['t_update'] / n:.0f} ms, mean render {1000 * state['t_render'] / n:.0f} ms")
+    return 0
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--output", "-o", help="output PNG path (default: crowd_sim/tuning/cost_grid_<simtime>.png)")
+    ap.add_argument("--video", action="store_true", help="live window that follows the planner")
+    ap.add_argument("--fps", type=float, default=15.0, help="max redraw rate in --video mode (default 15)")
+    ap.add_argument("--map-range", type=float, default=6.0, metavar="M",
+                    help="half-width of the scene panel around the kart in metres (default 6)")
+    ap.add_argument("--output", "-o", help="PNG path (default: crowd_sim/tuning/cost_grid_<simtime>.png)")
     ap.add_argument("--timeout", type=float, default=5.0, help="seconds to wait for a grid (default 5)")
-    ap.add_argument("--surface", action="store_true", help="draw a 3D surface of the total instead of slices")
     ap.add_argument("--no-show", action="store_true", help="only save the PNG, do not open a window")
     ap.add_argument("--reload", nargs="?", const=DEFAULT_PARAMS, metavar="YAML",
                     help="push predict_params from controller_params.yaml (or YAML) to the running "
                          "controller, replan from its last scan, then plot")
     args = ap.parse_args()
 
-    if args.no_show:
+    if args.no_show and not args.video:
         matplotlib.use("Agg")   # headless; must be set before the first figure is created
 
     rclpy.init()
+    src = GridSource()
     try:
-        msg = fetch_grid(args.timeout, reload_yaml=args.reload)
+        if args.reload:
+            src.reload(args.reload, args.timeout)
+        if args.video:
+            return run_video(src, args)
+        return run_once(src, args)
+    except KeyboardInterrupt:
+        return 130
     finally:
+        src.close()
         rclpy.shutdown()
-
-    if msg is None:
-        print(f"no CostGrid received on /cost_grid within {args.timeout:.0f}s. "
-              "Is the controller running, and has it processed at least one lidar scan?", file=sys.stderr)
-        return 1
-
-    sim_t = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
-    # several --reload runs happen at the same paused sim time, so add a wall-clock suffix
-    suffix = time.strftime("_%H%M%S") if args.reload else ""
-    out_path = args.output or os.path.join(DEFAULT_OUT_DIR, f"cost_grid_{sim_t:09.3f}s{suffix}.png")
-    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-    fig = plot(msg, out_path, args.surface)
-    print(out_path)
-    if not args.no_show:
-        fig.canvas.manager.set_window_title(os.path.basename(out_path))
-        plt.show()   # blocks until the window is closed
-    plt.close(fig)
-    return 0
 
 
 if __name__ == "__main__":

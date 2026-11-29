@@ -5,6 +5,7 @@
 #include "crowd_sim/rviz_helper.hpp"
 #include "ros_gz_interfaces/srv/spawn_entity.hpp"
 #include "nav_msgs/msg/odometry.hpp"
+#include "std_srvs/srv/trigger.hpp"
 
 using rclcpp::Node;
 using rclcpp::duration;
@@ -19,6 +20,7 @@ using visualization_msgs::msg::MarkerArray;
 using visualization_msgs::msg::Marker;
 using ros_gz_interfaces::srv::SpawnEntity;
 using nav_msgs::msg::Odometry;
+using std_srvs::srv::Trigger;
 using Eigen::Vector2d;
 
 class Crowd : public Node {
@@ -41,12 +43,25 @@ public:
     SpawnData spawn_data = get_spawn_data();
     AgentData agent_data = get_agent_data();
     spawn_agents(spawn_data, agent_data, agents_);
+    initial_agents_ = agents_;  // saved for ~/reset
     spawn_client_ = create_client<SpawnEntity>("/world/crowd_world/create");
     spawn_client_->wait_for_service(std::chrono::seconds(10));
     spawn_agents_gazebo(spawn_client_, agent_data, agents_);
 
     set_pose_client_ = create_client<SetEntityPose>("/world/crowd_world/set_pose");
     set_pose_client_->wait_for_service(std::chrono::seconds(10));
+
+    // Put every agent back at its spawn position with its original goal:
+    //   ros2 service call /crowd/reset std_srvs/srv/Trigger
+    reset_srv_ = create_service<Trigger>("~/reset",
+      [this] (const Trigger::Request::SharedPtr, Trigger::Response::SharedPtr res) {
+        agents_ = initial_agents_;
+        update_agents_gazebo(set_pose_client_, agents_);
+        last_update_time_ = now();
+        res->success = true;
+        res->message = std::to_string(agents_.size()) + " agents reset to spawn positions and goals";
+        RCLCPP_INFO(get_logger(), "%s", res->message.c_str());
+      });
 
     last_update_time_ = now();
     auto update_period = duration<double>(update_period_sec);
@@ -82,6 +97,8 @@ private:
 
   Vector2d robot_pos_;
   std::vector<Agent> agents_;
+  std::vector<Agent> initial_agents_;
+  shared_ptr<rclcpp::Service<Trigger>> reset_srv_;
 
   shared_ptr<rclcpp::Client<SpawnEntity>> spawn_client_;
   shared_ptr<rclcpp::Client<SetEntityPose>> set_pose_client_;

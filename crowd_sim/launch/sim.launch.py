@@ -22,7 +22,7 @@ def generate_launch_description():
     build_sdf(world_file, template_path, world_path)
 
     # Start Gazebo using ros_gz_sim's own launch file
-    start_unpaused = False
+    start_unpaused = True 
     gz_sim = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(os.path.join(
             get_package_share_directory('ros_gz_sim'), 'launch', 'gz_sim.launch.py')),

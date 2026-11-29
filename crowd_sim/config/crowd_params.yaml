@@ -2,16 +2,16 @@ crowd:
   ros__parameters:
     use_sim_time: true
     update_frequency: 20.0
-    num_agents: 0
+    num_agents: 7
 
     crowd:
       avoid_robot: false
-      spawn_left_right: true
-      spawn_top_bottom: false 
-      spawn_x_min: -5.0
-      spawn_x_max: 5.0
-      spawn_y_min: -5.0
-      spawn_y_max: 5.0
+      spawn_left_right: true 
+      spawn_top_bottom: true 
+      spawn_x_min: -4.5
+      spawn_x_max: 4.5
+      spawn_y_min: -4.5
+      spawn_y_max: 4.5
 
     # social force model (sfm.*)
     # Each agent feels a goal force (steer toward preferred speed at the goal)
