@@ -5,30 +5,20 @@ Creating a robot with a lidar and IMU that can pathfind through an area crowded 
 ROS2 is the industry standard framework for deploying code for robotics system. It consists of a system to publish and subscribe to topics. Gazebo is a widely used simulation that simulates realistic collisions, physics, and sensors. Using ROS2 and Gazebo is a common practice to develop initial software for robotic systems to rapidly test the control systems first in simulation, then on the robot. There are many advantages to this, as you can reproduce many hard to create scenarios in real life very easily in simulation, and you can rapidly develop and debug the code. I want to go into robotics in the future, but the problem is I have never used ROS2 or Gazebo before. This project solves the problem because I will learn a lot more about the 2 systems and how to use them in an actual project.
 
 ## How it works
-- Crowd simulation, math helpers, and robot code written in C++
-- Robot model (wheels, chassis, lidar sensor, IMU sensor) and walls written in a SDF file
-- Crowd geometry dynamically inserted into SDF file
-- physics and sensor simulation done in Gazebo (lidar detects where the people are, IMU tracks where robot is)
-- C++ code communicates with Gazebo simulation through ROS2-GAZEBO bridge (ROS2 library node)
-- parameters I can tune (crowd sim parameters, pathfinding algorithm parameters) stored in .YAML files that the C++ files read
-- dependencies and compilation done with XML and CmakeLists.txt files
-- RViz (part of the ROS2 library) for visualizing debug information (estimated velocity of each person, for example)
-- launch file (to launch ROS2 nodes, gazebo simulation, RViz, and ROS2-GAZEBO bridge) written in python
-- bash scripts to simplify process of compiling and running everything
-
-the system diagram is in docs/cs193 project flow diagram.png
-
-## Tech stack
-- **Language:** C++20, Python, CMake, bash
-- **Libraries:** ROS 2 Jazzy, Gazebo Harmonic, Eigen3, and standard libraries C++ libraries like std
-
-## Overview
 The project has 5 main pieces:
  - **Simulation**: Gazebo Harmonic handles physics, collisions, robot model, lidar, odometry
  - **Crowd node**: ROS2 node that creates people and updates them with social force model to avoid each other while reaching their goal
  - **Controller node**: ROS2 node that takes in the gazebo lidar data and plans the path the robot should take
  - **Plot costs node**: ROS2 node (python) that subscribes to a cost grid topic (most recent cost grid of pathplanner published by the controller node) and draws it. Also reads the controller_params.yaml file and updates the controller parameters for live tuning
  - **Visualization**: gazebo is just a simulation. For proper visualization of what is going on, RViz2 is used. The ROS2 nodes send whatever data that needs to be displayed to RViz2
+And I have bash scripts to simplify process of compiling and running everything
+
+Flow Diagram:
+![System flow diagram](docs/updated_flow_diagram.png)
+
+## Tech stack
+- **Language:** C++20, Python, CMake, bash
+- **Libraries:** ROS 2 Jazzy, Gazebo Harmonic, Eigen3, and standard libraries C++ libraries
 
  ## MVP scope
  - a gazebo simulation sdf file with robot config that has lidar and IMU sensors
@@ -146,39 +136,42 @@ run from any directory and any terminal.
 Optional: add short aliases to `~/.bashrc` so you can type `sim` instead of the full path:
 ```bash
 alias sim='~/ros2_ws/src/cs193project/scripts/build_run_sim.sh'
+alias simbuild='~/ros2_ws/src/cs193project/scripts/build_sim.sh'
 alias simrun='~/ros2_ws/src/cs193project/scripts/run_sim.sh'
 alias simkill='~/ros2_ws/src/cs193project/scripts/kill_sim.sh'
+alias simdebugbuild='~/ros2_ws/src/cs193project/scripts/build_debug_sim.sh'
+alias plotcosts='~/ros2_ws/src/cs193project/scripts/plot_costs.sh'
 ```
 Run `source ~/.bashrc` (or open a new terminal) for the aliases to take effect.
 
-## Project Structure
-### 2 ROS2 packages
-crowd_interfaces is a package defining custom message types
- - storing agent data
- - storing cost grid data
+### Useful services
+These are run in a second terminal while the sim is running. They need ROS sourced
+(`source /opt/ros/jazzy/setup.bash`).
 
-Crowd_sim is the main package
- - config holds all the .yaml files storing the parameters regarding the world, crowd, and pathfinding algorithm
- - gazebo_sim holds files for creating the world
- - include/crowd_sim is where all the header files are stored (ros2 convention)
- - launch holds the launch file that starts gazebo, ros2 nodes, and RViz (simrun calls this)
- - rviz holds the .rviz file that configures the RViz display
- - src holds all the actual logic regarding the crowd and the controller
- - tuning is where all the saved pngs go of the cost grid (created from the Plot costs node)
- - CMakeLists.txt and package.xml declare what dependencies are needed, what files need them, and how executables are created
- - docs is where all project documents go
- - scripts is folder containing all the bash scripts (and Plot costs node b/c I used it as a bash script)
-
-### Project features:
- - building the layout of the sim and the robot config (sim_world.sdf.template, build_sdf.py)
- - custom message types for storing agent and cost grid data so ros2 can send info to gazebo (crowd_interfaces)
- - spawning and visualizing agents in gazebo and RViz2 (agent.cpp/.hpp, build_sdf.py, crowd_params.yaml)
- - using a social force model to update agents (agent.cpp/.hpp, crowd_params.yaml)
- - turning raw lidar data into estimated agent positions (lidar.cpp/.hpp)
- - using hungarian algorithm to estimate velocities of the agents (hundarian.hpp, match.hpp, planning_math.cpp/.hpp)
- - creating a path planning algorithm (planning_math.cpp/.hpp, path_planning.cpp/.hpp)
- - creating bash scripts to easily build, run, and kill the sim
- - creating ros2 services for utilities like resetting robot position, updating parameters, etc
+Reset car position:
+```bash
+ros2 service call /controller/reset std_srvs/srv/Trigger
+```
+Reset agent positions:
+```bash
+ros2 service call /crowd/reset std_srvs/srv/Trigger
+```
+Force the controller to replan:
+```bash
+ros2 service call /controller/replan std_srvs/srv/Trigger
+```
+Show live plot costs video:
+```bash
+~/ros2_ws/src/cs193project/scripts/plot_costs.sh --video
+```
+Save a single cost grid snapshot to `crowd_sim/tuning/`:
+```bash
+~/ros2_ws/src/cs193project/scripts/plot_costs.sh
+```
+Push edited `controller_params.yaml` values into the running controller and replan:
+```bash
+~/ros2_ws/src/cs193project/scripts/plot_costs.sh --reload
+```
 
 
 ## Roadmap (from start of project)
