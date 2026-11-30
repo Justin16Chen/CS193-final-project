@@ -73,7 +73,7 @@ alias simkill='~/ros2_ws/src/cs193project/scripts/kill_sim.sh'
 ```
 
 ## Project Structure
-# 2 ROS2 packages
+### 2 ROS2 packages
 crowd_interfaces is a package defining custom message types
  - storing agent data
  - storing cost grid data
@@ -90,7 +90,7 @@ Crowd_sim is the main package
  - docs is where all project documents go
  - scripts is folder containing all the bash scripts (and Plot costs node b/c I used it as a bash script)
 
-# Project features:
+### Project features:
  - building the layout of the sim and the robot config (sim_world.sdf.template, build_sdf.py)
  - custom message types for storing agent and cost grid data so ros2 can send info to gazebo (crowd_interfaces)
  - spawning and visualizing agents in gazebo and RViz2 (agent.cpp/.hpp, build_sdf.py, crowd_params.yaml)
