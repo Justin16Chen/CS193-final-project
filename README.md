@@ -175,12 +175,14 @@ Push edited `controller_params.yaml` values into the running controller and repl
 
 
 ## Roadmap (from start of project)
-1. build my robot SDF and make sure it drives in gazebo with proper inertia and collisions with basic terminal 2. command to set speed for testing
-3. add a 2D lidar to the robot and build a world with walls and ground planes
-4. create a ROS package with a launch file that starts the gazebo sim and opens RVis
-5. create a pedestrian model and a node that controls the pedestrian to move in a straight line and avoid other pedestrians (social force model)
-6. use lidar data to estimate the positions and velocities of people
-6. write the algorithm for the robot to pathfind around the moving people assuming constant commanded output
+[x] build my robot SDF and make sure it drives in gazebo with proper inertia and collisions with basic terminal 2. command to set speed for testing
+[x] add a 2D lidar to the robot and build a world with walls and ground planes
+[x] create a ROS package with a launch file that starts the gazebo sim and opens RVis
+[x] create a pedestrian model and a node that controls the pedestrian to move in a straight line and avoid other pedestrians (social force model)
+[x] use lidar data to estimate the positions and velocities of people
+[x] write the algorithm for the robot to pathfind around the moving people assuming constant commanded output
+[ ] use actual IMU position instead of ground truth positon
+[ ] increase car consistency with further parameter and cost function tuning
 
 ## Future Plans:
  - use smoothing algorithms to improve lidar position accuracy
