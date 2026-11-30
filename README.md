@@ -194,3 +194,6 @@ Crowd_sim is the main package
  - use lidar to correct IMU drift by localizing off of walls for a better estiated robot position
  - create a small neural network where inputs are estimated positions and velocities of people and outputs are commanded speed and angular velocity and train it with reinforcement learning
 
+## Demo Video Link:
+https://youtu.be/-PRM_sSbG3A
+
