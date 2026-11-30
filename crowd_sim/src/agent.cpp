@@ -21,6 +21,7 @@ using visualization_msgs::msg::MarkerArray;
 using visualization_msgs::msg::Marker;
 using std::shared_ptr;
 
+// converts an agent to a person that can be published to rviz
 Person agent_to_person(Agent& agent) {
   Person p;
   p.id = agent.id;
@@ -192,7 +193,7 @@ Agent create_robot_agent(AgentData data, Vector2d robot_pos) {
 // takes dt in seconds
 void update_agents(SpawnData spawn_data, AgentData data, std::vector<Agent>& agents, double dt) {
   // calculate all accelerations
-  std::vector<Vector2d> accels(agents.size(), Vector2d::Zero());
+  vec2d_list accels(agents.size(), Vector2d::Zero());
   for (size_t i = 0; i < agents.size(); i++) {
     Agent& a = agents[i];
     if (AGENT_IS_ROBOT(a))
@@ -250,6 +251,22 @@ void update_agents(SpawnData spawn_data, AgentData data, std::vector<Agent>& age
     }
     a.pos += a.vel * dt;
   }
+}
+
+vec2d_list agent_positions(const std::vector<Agent>& agents) {
+  vec2d_list out;
+  for (const Agent& a : agents)
+    if (!AGENT_IS_ROBOT(a))
+      out.push_back(a.pos);
+  return out;
+}
+
+vec2d_list agent_velocities(const std::vector<Agent>& agents) {
+  vec2d_list out;
+  for (const Agent& a : agents)
+    if (!AGENT_IS_ROBOT(a))
+      out.push_back(a.vel);
+  return out;
 }
 
 void update_agents_gazebo(shared_ptr<rclcpp::Client<SetEntityPose>>& client,

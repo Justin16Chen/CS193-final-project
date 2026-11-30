@@ -2,8 +2,8 @@
 #include "crowd_sim/match.hpp"
 #include <cmath>
 
-std::vector<Vector2d> estimate_velocities(std::vector<Vector2d> old_positions,
-                                          std::vector<Vector2d> new_positions,
+vec2d_list estimate_velocities(vec2d_list old_positions,
+                                          vec2d_list new_positions,
                                           double dt, double d_max, double max_speed) {
     std::vector<Vector2d> vel(new_positions.size(), Vector2d::Zero());
     if (dt < 1e-5)
@@ -48,8 +48,7 @@ Vector2d get_future_robot_position(Vector2d robot_position, double robot_heading
   return Eigen::Rotation2Dd(robot_heading) * local_displacement + robot_position;
 }
 
-double calculate_dist_cost(PredictParams predict_params, const vec2d_list& positions, Vector2d robot_position, bool& too_close) {
-  too_close = false;
+double calculate_dist_cost(PredictParams predict_params, const vec2d_list& positions, Vector2d robot_position) {
   if (positions.size() == 0) {
     return 0;
   }

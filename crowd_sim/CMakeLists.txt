@@ -19,6 +19,7 @@ find_package(rclcpp REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
+find_package(std_msgs REQUIRED)
 find_package(visualization_msgs REQUIRED)
 find_package(crowd_interfaces REQUIRED)
 find_package(std_srvs REQUIRED)
@@ -46,7 +47,7 @@ endif()
 add_executable(controller src/controller.cpp src/rviz_helper.cpp src/lidar.cpp src/path_planning.cpp src/planning_math.cpp)
 ament_target_dependencies(controller
   rclcpp
-  sensor_msgs geometry_msgs visualization_msgs nav_msgs crowd_interfaces std_srvs ros_gz_interfaces
+  sensor_msgs geometry_msgs std_msgs visualization_msgs nav_msgs crowd_interfaces std_srvs ros_gz_interfaces
   tf2 tf2_geometry_msgs)
 target_link_libraries(controller Eigen3::Eigen)
 target_include_directories(controller PRIVATE include)
@@ -54,7 +55,7 @@ target_include_directories(controller PRIVATE include)
 add_executable(crowd src/crowd.cpp src/agent.cpp src/rviz_helper.cpp)
 ament_target_dependencies(crowd 
   rclcpp
-  crowd_interfaces ros_gz_interfaces std_srvs
+  crowd_interfaces ros_gz_interfaces std_srvs std_msgs
   visualization_msgs nav_msgs)
 target_link_libraries(crowd Eigen3::Eigen)
 target_include_directories(crowd PRIVATE include)

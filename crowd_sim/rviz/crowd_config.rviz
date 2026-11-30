@@ -117,7 +117,7 @@ Visualization Manager:
       Enabled: true
       Name: Marker
       Namespaces:
-        lidar_position: true
+        {}
       Topic:
         Depth: 5
         Durability Policy: Volatile
@@ -130,7 +130,7 @@ Visualization Manager:
       Enabled: true
       Name: Marker
       Namespaces:
-        goal_position: true
+        {}
       Topic:
         Depth: 5
         Durability Policy: Volatile
@@ -143,7 +143,7 @@ Visualization Manager:
       Enabled: true
       Name: Marker
       Namespaces:
-        robot_heading: true
+        {}
       Topic:
         Depth: 5
         Durability Policy: Volatile
@@ -156,7 +156,7 @@ Visualization Manager:
       Enabled: true
       Name: Marker
       Namespaces:
-        ground_truth_lidar_position: true
+        {}
       Topic:
         Depth: 5
         Durability Policy: Volatile
@@ -169,7 +169,7 @@ Visualization Manager:
       Enabled: true
       Name: Marker
       Namespaces:
-        ground_truth_robot_heading: true
+        {}
       Topic:
         Depth: 5
         Durability Policy: Volatile
@@ -231,18 +231,18 @@ Visualization Manager:
         Swap Stereo Eyes: false
         Value: false
       Focal Point:
-        X: 2.1667957305908203
-        Y: 0.00859838631004095
-        Z: 0.18647922575473785
+        X: 0.3757944107055664
+        Y: 1.1701143980026245
+        Z: -1.1516098976135254
       Focal Shape Fixed Size: true
       Focal Shape Size: 0.05000000074505806
       Invert Z Axis: false
       Name: Current View
       Near Clip Distance: 0.009999999776482582
-      Pitch: 1.4197962284088135
+      Pitch: 0.9147965312004089
       Target Frame: <Fixed Frame>
       Value: Orbit (rviz)
-      Yaw: 3.0053961277008057
+      Yaw: 3.185396671295166
     Saved: ~
 Window Geometry:
   Displays:
@@ -260,5 +260,5 @@ Window Geometry:
   Views:
     collapsed: false
   Width: 1908
-  X: 1770
-  Y: 239
+  X: 1789
+  Y: 168

@@ -14,6 +14,7 @@
 #include "ros_gz_interfaces/msg/entity.hpp"
 #include "spawn_data.hpp"
 #include "agent_data.hpp"
+#include "crowd_sim/utils.hpp"
 
 using std::shared_ptr;
 using ros_gz_interfaces::srv::SpawnEntity;
@@ -47,6 +48,10 @@ void spawn_agents_gazebo(shared_ptr<rclcpp::Client<SpawnEntity>>& client,
 void change_agent_goal(SpawnData spawn_data, Agent& agent);
 
 void update_agents(SpawnData spawn_data, AgentData agent_data, std::vector<Agent>& agents, double dt);
+
+// positions / velocities of the non-robot agents, in agent order
+vec2d_list agent_positions(const std::vector<Agent>& agents);
+vec2d_list agent_velocities(const std::vector<Agent>& agents);
 
 void update_agents_gazebo(shared_ptr<rclcpp::Client<SetEntityPose>>& client, 
                           const std::vector<Agent>& agents);

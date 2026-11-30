@@ -8,8 +8,6 @@ using Eigen::Vector2d;
 
 // define helpers
 #define EPSILON (1e-9)
-#define INVALID_CELL (-1)
-#define COST_IS_VALID(cost) (std::abs((cost) - INVALID_CELL) > EPSILON)
 #define NUM_TIMES(predict) (int)(((predict).ahead_time + EPSILON) / (predict).time_resolution + 1)
 #define NUM_SPEEDS(predict) (int)((predict.max_speed - predict.min_speed + EPSILON) / predict.speed_resolution + 1)
 #define NUM_ANGULAR_VELS(predict) (int)((2 * predict.max_angular_vel + EPSILON) / predict.angular_vel_resolution + 1)
@@ -57,7 +55,7 @@ vec2d_list get_future_positions(const vec2d_list& positions, const vec2d_list& v
 Vector2d get_future_robot_position(Vector2d robot_position, double robot_heading, OutputInfo output_info);
 
 // dist_cost * sum over agents of exp(-d^2 / (2 b^2)), b = dist_cost_guassian_b.
-double calculate_dist_cost(PredictParams predict_params, const vec2d_list& positions, Vector2d robot_position, bool& too_close);
+double calculate_dist_cost(PredictParams predict_params, const vec2d_list& positions, Vector2d robot_position);
 
 // away_from_goal_cost * closest distance between the goal and the path driven during
 // output_info.time (straight segment or circular arc). 0 if the path passes through the goal.

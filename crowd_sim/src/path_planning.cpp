@@ -106,20 +106,10 @@ PlanResult calculate_output(const vec2d_list& positions, const vec2d_list& veloc
         vec2d_list future_positions = get_future_positions(positions, velocities, time);
         Vector2d future_robot_position = get_future_robot_position(robot_position, robot_heading, output_info);
 
-        bool too_close;
-        double dist_cost = calculate_dist_cost(predict, future_positions, future_robot_position, too_close);
-        if (too_close)
-          any_time_too_close = true;
-        if (!COST_IS_VALID(dist_cost)) {
-          grid.dist[cell] = dist_cost;
-          break;
-        }
-        grid.dist[cell] += dist_cost;
+        double dist_cost = calculate_dist_cost(predict, future_positions, future_robot_position);
+        grid.dist[cell] = std::max(grid.dist[cell], dist_cost);
       }
-      bool valid_cost = COST_IS_VALID(grid.dist[cell]);
-      if (valid_cost) { // still want to compute other values for debugging
-        grid.dist[cell] /= num_times; // normalize the distance
-      }
+      //grid.dist[cell] /= num_times; // normalize the distance
       // square the cost if any timestep got too close to an agent
       if (any_time_too_close) {
         grid.dist[cell] *= sqrt(grid.dist[cell]);
@@ -140,19 +130,17 @@ PlanResult calculate_output(const vec2d_list& positions, const vec2d_list& veloc
       grid.diff_from_preferred[cell] += diff_from_preferred_speed_cost;
 
       // update update total cost and pick if the dist_cost is valid
-      if (valid_cost) {
-        grid.total[cell] += away_from_goal_cost + diff_from_prev_output_cost + diff_from_preferred_speed_cost;
-        bool found_new_min = false;
-        if (min_speed_idx == -1)
-          found_new_min = true;
-        else {
-          size_t min_cell = (size_t)min_speed_idx * num_angular_vels + min_ang_vel_idx;
-          found_new_min = grid.total[cell] < grid.total[min_cell];
-        }
-        if (found_new_min) {
-          min_speed_idx = speed_idx;
-          min_ang_vel_idx = ang_vel_idx;
-        }
+      grid.total[cell] += away_from_goal_cost + diff_from_prev_output_cost + diff_from_preferred_speed_cost;
+      bool found_new_min = false;
+      if (min_speed_idx == -1)
+        found_new_min = true;
+      else {
+        size_t min_cell = (size_t)min_speed_idx * num_angular_vels + min_ang_vel_idx;
+        found_new_min = grid.total[cell] < grid.total[min_cell];
+      }
+      if (found_new_min) {
+        min_speed_idx = speed_idx;
+        min_ang_vel_idx = ang_vel_idx;
       }
     }
   }

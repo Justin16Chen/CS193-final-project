@@ -10,6 +10,7 @@
 #include "crowd_sim/rviz_helper.hpp"
 #include "nav_msgs/msg/odometry.hpp"
 #include "std_srvs/srv/trigger.hpp"
+#include "crowd_sim/vec2d_msg.hpp"
 #include "ros_gz_interfaces/srv/set_entity_pose.hpp"
 #include "ros_gz_interfaces/msg/entity.hpp"
 #include "geometry_msgs/msg/pose.hpp"
@@ -29,6 +30,7 @@ using nav_msgs::msg::Odometry;
 using geometry_msgs::msg::Pose;
 using geometry_msgs::msg::Point;
 using std_srvs::srv::Trigger;
+using std_msgs::msg::Float64MultiArray;
 using ros_gz_interfaces::srv::SetEntityPose;
 using ros_gz_interfaces::msg::Entity;
 using Eigen::Vector3d;
@@ -72,7 +74,9 @@ public:
           return;
         }
         Pose lidar_pose = use_ground_truth_pose_ ? get_ground_truth_lidar_pose() : get_lidar_pose();
-        PlanResult plan = calculate_output(prev_agent_pos_, smooth_velocities(prev_agent_vels_, smooth_params),
+        vec2d_list vel = use_ground_truth_agents_ ? prev_agent_vels_.back()
+                                                  : smooth_velocities(prev_agent_vels_, smooth_params);
+        PlanResult plan = calculate_output(prev_agent_pos_, vel,
           predict_params_, lidar_pose, goal_position_, prev_output_);
         publish_cost_grid_(plan.grid);
         res->success = true;
@@ -154,6 +158,15 @@ public:
     // the paused instant.
     cost_grid_pub_ = create_publisher<CostGrid>("cost_grid", rclcpp::QoS(1).transient_local());
 
+    // ground-truth agent state from the crowd node (est_params.use_ground_truth)
+    use_ground_truth_agents_ = est_params.use_ground_truth;
+    gt_agent_pos_sub_ = create_subscription<Float64MultiArray>("ground_truth_agent_positions", 10,
+      [this] (const Float64MultiArray& msg) { gt_agent_pos_ = msg_to_vec2d_list(msg); });
+    gt_agent_vel_sub_ = create_subscription<Float64MultiArray>("ground_truth_agent_velocities", 10,
+      [this] (const Float64MultiArray& msg) { gt_agent_vel_ = msg_to_vec2d_list(msg); });
+    if (use_ground_truth_agents_)
+      RCLCPP_INFO(get_logger(), "est_params.use_ground_truth: planning on the crowd's true agent positions and velocities");
+
     last_update_time_ = now();
     scan_sub_ = create_subscription<LaserScan>("lidar", 10,
       [this, est_params, smooth_params] (const LaserScan & raw_scan) {
@@ -164,24 +177,35 @@ public:
         Pose lidar_pose = use_ground_truth_pose_ ? get_ground_truth_lidar_pose() : get_lidar_pose();
         lidar_pub_->publish(create_lidar_markers(raw_scan, now(), lidar_pose));
 
-        vec2d_list est_agent_pos = estimate_agent_positions(raw_scan, est_params, lidar_pose);
-        est_agent_pos_pub_->publish(create_est_position_markers(est_agent_pos, now()));
-
+        vec2d_list est_agent_pos;
         vec2d_list est_agent_vel;
-        if (dt <= 0.01) {
-          RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
-            "scan arrived with no sim-time advance (dt=0); agent velocities set to zero this cycle");
-          if (!prev_agent_vels_.empty() && prev_agent_vels_.back().size() == est_agent_pos.size())
-            est_agent_vel = prev_agent_vels_.back();
-          else
+        if (use_ground_truth_agents_) {
+          est_agent_pos = gt_agent_pos_;
+          est_agent_vel = gt_agent_vel_;
+          if (est_agent_vel.size() != est_agent_pos.size())  // topics arrive separately; never mismatch
             est_agent_vel.assign(est_agent_pos.size(), Vector2d::Zero());
         }
         else {
-          est_agent_vel = estimate_velocities(prev_agent_pos_, est_agent_pos, dt,
-            est_params.max_position_dist_diff, est_params.max_agent_speed);
+          est_agent_pos = estimate_agent_positions(raw_scan, est_params, lidar_pose);
+          if (dt <= 0.01) {
+            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+              "scan arrived with no sim-time advance (dt=0); agent velocities set to zero this cycle");
+            if (!prev_agent_vels_.empty() && prev_agent_vels_.back().size() == est_agent_pos.size())
+              est_agent_vel = prev_agent_vels_.back();
+            else
+              est_agent_vel.assign(est_agent_pos.size(), Vector2d::Zero());
+          }
+          else {
+            est_agent_vel = estimate_velocities(prev_agent_pos_, est_agent_pos, dt,
+              est_params.max_position_dist_diff, est_params.max_agent_speed);
+          }
         }
+        est_agent_pos_pub_->publish(create_est_position_markers(est_agent_pos, now()));
+
         prev_agent_vels_.push_back(est_agent_vel);
-        vec2d_list smoothed_vel = smooth_velocities(prev_agent_vels_, smooth_params);
+        // ground truth is exact; smoothing would only add lag
+        vec2d_list smoothed_vel = use_ground_truth_agents_ ? est_agent_vel
+                                                           : smooth_velocities(prev_agent_vels_, smooth_params);
         est_agent_vel_pub_->publish(create_velocity_markers(est_agent_pos, smoothed_vel, now()));
 
         prev_agent_pos_ = est_agent_pos;
@@ -243,6 +267,8 @@ private:
   shared_ptr<Subscription<LaserScan>> scan_sub_;
   shared_ptr<Subscription<Odometry>> odo_sub_;
   shared_ptr<Subscription<Odometry>> ground_truth_sub_;
+  shared_ptr<Subscription<Float64MultiArray>> gt_agent_pos_sub_;
+  shared_ptr<Subscription<Float64MultiArray>> gt_agent_vel_sub_;
   shared_ptr<Publisher<Marker>> ground_truth_position_pub_;
   shared_ptr<Publisher<Marker>> ground_truth_heading_pub_;
   shared_ptr<Publisher<Twist>> cmd_vel_pub_;
@@ -269,6 +295,9 @@ private:
   std::vector<vec2d_list> prev_agent_vels_;
   Twist prev_output_;
   bool use_ground_truth_pose_;
+  bool use_ground_truth_agents_ = false;
+  vec2d_list gt_agent_pos_;   // latest from the crowd node
+  vec2d_list gt_agent_vel_;
 
   // live planner params + inputs of the last scan, for the replan service
   PredictParams predict_params_;
@@ -324,6 +353,7 @@ private:
     declare_parameter("est_params.agent_width", 0.4);
     declare_parameter("est_params.max_position_dist_diff", 0.2);
     declare_parameter("est_params.max_agent_speed", 2.0);
+    declare_parameter("est_params.use_ground_truth", false);
     double max_dist_diff = get_parameter("est_params.max_dist_diff").as_double();
     double agent_width = get_parameter("est_params.agent_width").as_double();
     double max_position_dist_diff = get_parameter("est_params.max_position_dist_diff").as_double();
@@ -331,7 +361,8 @@ private:
       .max_lidar_dist_diff = max_dist_diff,
       .agent_width = agent_width,
       .max_position_dist_diff = max_position_dist_diff,
-      .max_agent_speed = get_parameter("est_params.max_agent_speed").as_double()
+      .max_agent_speed = get_parameter("est_params.max_agent_speed").as_double(),
+      .use_ground_truth = get_parameter("est_params.use_ground_truth").as_bool()
     };
   }
   SmoothParams get_smooth_params_() {

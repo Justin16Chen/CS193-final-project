@@ -3,9 +3,11 @@
 #include "visualization_msgs/msg/marker_array.hpp"
 #include "crowd_sim/agent.hpp"
 #include "crowd_sim/rviz_helper.hpp"
+#include "crowd_sim/utils.hpp"
 #include "ros_gz_interfaces/srv/spawn_entity.hpp"
 #include "nav_msgs/msg/odometry.hpp"
 #include "std_srvs/srv/trigger.hpp"
+#include "crowd_sim/vec2d_msg.hpp"
 
 using rclcpp::Node;
 using rclcpp::duration;
@@ -21,6 +23,7 @@ using visualization_msgs::msg::Marker;
 using ros_gz_interfaces::srv::SpawnEntity;
 using nav_msgs::msg::Odometry;
 using std_srvs::srv::Trigger;
+using std_msgs::msg::Float64MultiArray;
 using Eigen::Vector2d;
 
 class Crowd : public Node {
@@ -35,6 +38,9 @@ public:
     crowd_pub_ = create_publisher<PersonArray>("people", 10);
     people_marker_pub_ = create_publisher<MarkerArray>("people_markers", 10);
     arrow_marker_pub_ = create_publisher<MarkerArray>("arrow_markers", 10);
+    // ground truth for the controller's est_params.use_ground_truth mode
+    agent_pos_pub_ = create_publisher<Float64MultiArray>("ground_truth_agent_positions", 10);
+    agent_vel_pub_ = create_publisher<Float64MultiArray>("ground_truth_agent_velocities", 10);
     robot_imu_sub_ = create_subscription<Odometry>("model/robot/odometry", 10, [this] (const Odometry& odo) {
       robot_pos_.x() = odo.pose.pose.position.x;
       robot_pos_.y() = odo.pose.pose.position.y;
@@ -78,6 +84,8 @@ public:
       }
       PersonArray people = agents_to_people(agents_);
       crowd_pub_->publish(people);
+      agent_pos_pub_->publish(vec2d_list_to_msg(agent_positions(agents_)));
+      agent_vel_pub_->publish(vec2d_list_to_msg(agent_velocities(agents_)));
       publish_agent_markers(t, agent_data, agents_, people_marker_pub_, arrow_marker_pub_);
 
       if (crowd_avoid_robot)
@@ -94,6 +102,8 @@ private:
   shared_ptr<Publisher<MarkerArray>> people_marker_pub_;
   shared_ptr<Publisher<MarkerArray>> arrow_marker_pub_;
   shared_ptr<Subscription<Odometry>> robot_imu_sub_;
+  shared_ptr<Publisher<Float64MultiArray>> agent_pos_pub_;
+  shared_ptr<Publisher<Float64MultiArray>> agent_vel_pub_;
 
   Vector2d robot_pos_;
   std::vector<Agent> agents_;
