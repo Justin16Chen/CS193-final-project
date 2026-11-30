@@ -10,6 +10,8 @@ using Eigen::Vector3d;
 #define LIDAR_SCAN_HEIGHT (0.4)
 #define LIDAR_OFFSET  (2 / 3.14159) // average value of sin(theta) over interval [0, pi]
 
+// raw lidar scan has infinities and NaNs for when the lidar does not hit anything
+// cleans out non numbers and replaces them with clamped values
 LaserScan clean_lidar_scan(LaserScan raw_scan) {
   for (unsigned long int i = 0; i < raw_scan.ranges.size(); i++) {
     double dist = raw_scan.ranges[i];
@@ -22,6 +24,7 @@ LaserScan clean_lidar_scan(LaserScan raw_scan) {
   return raw_scan;
 }
 
+// creates the MarkerArray object to visualize the lidar scan
 MarkerArray create_lidar_markers(const LaserScan& raw_scan, rclcpp::Time time, Pose lidar_pose) {
   LaserScan scan = clean_lidar_scan(raw_scan);
   MarkerArray marker_array;
@@ -32,7 +35,7 @@ MarkerArray create_lidar_markers(const LaserScan& raw_scan, rclcpp::Time time, P
   marker_array.markers.push_back(create_clear_marker("lidar_lines", time));
  
   ColorRGBA color = make_color(0.2, 0.8, 0.2, 1);
-  double rays_per_radian = 0.5 / DEG2RAD(1.);
+  double rays_per_radian = 0.5 / DEG2RAD(1.); // needed to add this because was publishing too many rays to rviz
   double min_angle_between_rays = 1. / rays_per_radian;
   double last_drawn_angle = -std::numeric_limits<double>::infinity();
   for (long unsigned int i = 0; i < scan.ranges.size(); i++) {
@@ -51,6 +54,9 @@ MarkerArray create_lidar_markers(const LaserScan& raw_scan, rclcpp::Time time, P
   return marker_array;
 }
 
+// given a current segment of a lidar scan, it segments it and adds the appropriate amount of estimated positions
+// known flaw: reports long flat surfaces as having a slight arc to them
+// this is why the walls appear slighly curved
 void add_est_positions(std::vector<Vector2d>& positions, const LaserScan& scan, const EstimationParams& est_params,
   Pose lidar_pose, int start_idx, int i, double total_dist) {
   int indices = i - start_idx;
@@ -71,6 +77,8 @@ void add_est_positions(std::vector<Vector2d>& positions, const LaserScan& scan, 
   }
 }
 
+// given a lidar scan it returns a list of estimated agent positions
+// estimated positions not guaranteed to have all the agents because some could be obscructed by others
 std::vector<Vector2d> estimate_agent_positions(const LaserScan& scan,
   const EstimationParams& est_params, Pose lidar_pose) {
   static int num = 0;
@@ -122,10 +130,11 @@ std::vector<Vector2d> estimate_agent_positions(const LaserScan& scan,
   return positions;
 }
 
+// creates the MarkerArray object to visualize estimated agent positions
 MarkerArray create_est_position_markers(std::vector<Vector2d> positions, rclcpp::Time time) {
   MarkerArray markers;
   markers.markers.push_back(create_clear_marker("est_positions", time));
-  ColorRGBA color = make_color(0.1, 0.1, 0.9, 0.7);
+  ColorRGBA color = make_color(0.1, 0.1, 0.9, 0.7); // 0.7 opacity to show its estimated and not actual
   double radius = 0.2;
   double height = 1.;
   for (unsigned long int i = 0; i < positions.size(); i++) {

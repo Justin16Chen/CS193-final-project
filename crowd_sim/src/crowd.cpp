@@ -49,7 +49,7 @@ public:
     SpawnData spawn_data = get_spawn_data();
     AgentData agent_data = get_agent_data();
     spawn_agents(spawn_data, agent_data, agents_);
-    initial_agents_ = agents_;  // saved for ~/reset
+    initial_agents_ = agents_;  // need to know initial agent info for the reset agents service
     spawn_client_ = create_client<SpawnEntity>("/world/crowd_world/create");
     spawn_client_->wait_for_service(std::chrono::seconds(10));
     spawn_agents_gazebo(spawn_client_, agent_data, agents_);
@@ -57,8 +57,8 @@ public:
     set_pose_client_ = create_client<SetEntityPose>("/world/crowd_world/set_pose");
     set_pose_client_->wait_for_service(std::chrono::seconds(10));
 
-    // Put every agent back at its spawn position with its original goal:
-    //   ros2 service call /crowd/reset std_srvs/srv/Trigger
+    // put every agent back at its spawn position with its original goal
+    // command: ros2 service call /crowd/reset std_srvs/srv/Trigger
     reset_srv_ = create_service<Trigger>("~/reset",
       [this] (const Trigger::Request::SharedPtr, Trigger::Response::SharedPtr res) {
         agents_ = initial_agents_;
@@ -113,6 +113,7 @@ private:
   shared_ptr<rclcpp::Client<SpawnEntity>> spawn_client_;
   shared_ptr<rclcpp::Client<SetEntityPose>> set_pose_client_;
 
+  // helper functions to read params and build information structs from them
   SpawnData get_spawn_data() {
     declare_parameter("num_agents", 5);
     declare_parameter("crowd.spawn_left_right", true);

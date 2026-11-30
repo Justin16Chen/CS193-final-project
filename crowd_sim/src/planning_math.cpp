@@ -24,7 +24,8 @@ vec2d_list estimate_velocities(vec2d_list old_positions,
 }
 
 
-
+// estimates the future positions of the agents time seconds in the future
+// estimation because it is assuming constant velocity
 vec2d_list get_future_positions(const vec2d_list& positions, const vec2d_list& velocities, double time) {
   vec2d_list future_positions(positions.size(), Vector2d::Zero());
   for (unsigned long int i = 0; i < positions.size(); i++) {
@@ -33,6 +34,7 @@ vec2d_list get_future_positions(const vec2d_list& positions, const vec2d_list& v
   return future_positions;
 }
 
+// estimates future robot position using kinematic bycicle model
 Vector2d get_future_robot_position(Vector2d robot_position, double robot_heading, OutputInfo output_info) {
   Vector2d local_displacement;
   double linear_distance = output_info.speed * output_info.time;
@@ -40,11 +42,12 @@ Vector2d get_future_robot_position(Vector2d robot_position, double robot_heading
     local_displacement = Vector2d(linear_distance, 0);
   }
   else {
-    // if ang_vel is negative, this will be negative
+    // if ang_vel is negative, the radius will be negative
     double radius = output_info.speed / output_info.ang_vel;
     double angle_traveled = output_info.ang_vel * output_info.time; 
     local_displacement = Vector2d(radius * sin(angle_traveled), radius * (1 - cos(angle_traveled)));
   }
+  // need to convert local_displacement from robot's frame of reference to global frame of reference
   return Eigen::Rotation2Dd(robot_heading) * local_displacement + robot_position;
 }
 
@@ -52,7 +55,7 @@ double calculate_dist_cost(PredictParams predict_params, const vec2d_list& posit
   if (positions.size() == 0) {
     return 0;
   }
-  // Gaussian cost per agent
+  // gaussian cost per agent
   double two_b_sq = 2. * predict_params.dist_cost_guassian_b * predict_params.dist_cost_guassian_b;
   double total = 0;
   for (Vector2d position : positions) {
@@ -116,6 +119,8 @@ double calculate_dist_from_goal_cost(PredictParams predict_params, Vector2d robo
   return predict_params.away_from_goal_cost * dist_end;
 }
 
+// dont want the robot to jitter between multiple valid outputs
+// so penalzie the output based on how different it is from previous one
 double calculate_diff_from_prev_output_cost(PredictParams predict_params, OutputInfo cur_output, OutputInfo prev_output) {
   if (predict_params.diff_from_prev_output_cost < 0.0001)
     return 0;
@@ -126,6 +131,8 @@ double calculate_diff_from_prev_output_cost(PredictParams predict_params, Output
   return (cur_vel - prev_vel).squaredNorm() * predict_params.diff_from_prev_output_cost;
 }
 
+// sometimes robot was going unecessarily slow so this cost pushes the robot to a desired speed 
+// that I have control over
 double calculate_diff_from_preferred_speed_cost(PredictParams predict_params,
   double cur_speed) {
     double diff = std::abs(cur_speed - predict_params.preferred_speed);

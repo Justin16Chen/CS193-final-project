@@ -49,9 +49,10 @@ public:
     declare_predict_params_();
     predict_params_ = read_predict_params_();
 
-    // predict_params.* are live: `ros2 param load /controller controller_params.yaml`
-    // (or plot_costs.py --reload) pushes the yaml to the running node and this
-    // callback rebuilds the struct, so the next scan and the next replan use it.
+    // since predict_params.yaml is live, need to dynamically reload params
+    // this callback is called when params are changed
+    // it updated predict_params_ (instance data) so future calls to the path palnning
+    // algorithm use the updated parameters
     param_cb_handle_ = add_post_set_parameters_callback(
       [this] (const std::vector<rclcpp::Parameter>& params) {
         for (const auto& p : params) {
@@ -63,9 +64,8 @@ public:
         }
       });
 
-    // Re-run the planner on the inputs from the most recent scan and republish
-    // the cost grid, without publishing cmd_vel. Works while Gazebo is paused,
-    // which is what plot_costs.py --reload relies on.
+    // rerun the planner on the inputs from the most recent scan and republishes the cost grid
+    // helpful when tuning with the plot costs node
     replan_srv_ = create_service<Trigger>("~/replan",
       [this, smooth_params] (const Trigger::Request::SharedPtr, Trigger::Response::SharedPtr res) {
         if (prev_agent_vels_.empty()) {
@@ -86,8 +86,8 @@ public:
 
     set_pose_client_ = create_client<SetEntityPose>("/world/crowd_world/set_pose");
 
-    // Put the robot back at its start pose with the original goal:
-    //   ros2 service call /controller/reset std_srvs/srv/Trigger
+    // put the robot back at its start pose with the original goal
+    // command is ros2 service call /controller/reset std_srvs/srv/Trigger
     reset_srv_ = create_service<Trigger>("~/reset",
       [this] (const Trigger::Request::SharedPtr, Trigger::Response::SharedPtr res) {
         Pose start_pose = read_initial_pose_();
@@ -115,12 +115,12 @@ public:
       Pose lidar_pose = use_ground_truth_pose_? get_ground_truth_lidar_pose() : get_lidar_pose();
       Vector3d lidar_position = Vector3d(lidar_pose.position.x, lidar_pose.position.y, 0.);
       Vector3d lidar_to_goal = lidar_position - Vector3d(goal_position_.x(), goal_position_.y(), 0);
+      // when car gets close enough to the goal, update the goal and reorient the car
       if (lidar_to_goal.squaredNorm() < goal_dist_threshold_squared_) {
         goal_position_ = reassign_goal_position_(goal_position_);
         face_goal_();
       }
-      // Heading of the odometry estimate in the world frame (includes the
-      // re-anchored odometry origin, unlike the raw odo_pose_ yaw).
+      // publish poses for rviz
       double yaw = tf2::getYaw(get_odo_pose().orientation);
       lidar_pos_pub_->publish(create_marker_cylinder("lidar_position", 0, now(),
         lidar_position, 0.1, 1.5,
@@ -153,13 +153,12 @@ public:
     est_agent_vel_pub_ = create_publisher<MarkerArray>("est_agent_velocities", 10);
     lidar_pub_ = create_publisher<MarkerArray>("lidar_distances", 10);
     cmd_vel_pub_ = create_publisher<Twist>("cmd_vel", 10);
-    // Transient-local, depth 1: the latest grid stays cached, so plot_costs.py
-    // can be started after the sim is paused and still receive the grid for
-    // the paused instant.
+    // trainsient local means the latest grid stays cached
+    // so any subscribers that subscribe even after the message has been published still recieve the message
     cost_grid_pub_ = create_publisher<CostGrid>("cost_grid", rclcpp::QoS(1).transient_local());
 
-    // ground-truth agent state from the crowd node (est_params.use_ground_truth)
     use_ground_truth_agents_ = est_params.use_ground_truth;
+    // using Float64MultiArray message type to represent list of vector2ds
     gt_agent_pos_sub_ = create_subscription<Float64MultiArray>("ground_truth_agent_positions", 10,
       [this] (const Float64MultiArray& msg) { gt_agent_pos_ = msg_to_vec2d_list(msg); });
     gt_agent_vel_sub_ = create_subscription<Float64MultiArray>("ground_truth_agent_velocities", 10,
@@ -179,6 +178,7 @@ public:
 
         vec2d_list est_agent_pos;
         vec2d_list est_agent_vel;
+        // lots of different cases for what the estimated agent positions and velocities could be
         if (use_ground_truth_agents_) {
           est_agent_pos = gt_agent_pos_;
           est_agent_vel = gt_agent_vel_;
@@ -203,7 +203,8 @@ public:
         est_agent_pos_pub_->publish(create_est_position_markers(est_agent_pos, now()));
 
         prev_agent_vels_.push_back(est_agent_vel);
-        // ground truth is exact; smoothing would only add lag
+        // only smooth if not using ground truth
+        // when using ground truth smoothing would only add lag
         vec2d_list smoothed_vel = use_ground_truth_agents_ ? est_agent_vel
                                                            : smooth_velocities(prev_agent_vels_, smooth_params);
         est_agent_vel_pub_->publish(create_velocity_markers(est_agent_pos, smoothed_vel, now()));
@@ -213,16 +214,19 @@ public:
           prev_agent_vels_.erase(prev_agent_vels_.begin());
         }
 
+        // calling the path planning algorithm
         PlanResult plan = calculate_output(est_agent_pos, smoothed_vel, predict_params_, lidar_pose, goal_position_, prev_output_);
         Twist commanded_output = plan.cmd;
         publish_cost_grid_(plan.grid);
         cmd_vel_pub_->publish(commanded_output);
         cmd_vel_pub_->publish(commanded_output);
-        prev_output_ = commanded_output;
+        prev_output_ = commanded_output; // previous output required by path planning algorithm so store it
       }
     );
   }
 
+  // gazebo odometry assumes robot starts at (0,0,0deg) and does not consider initial pose
+  // need to transform raw odometry pose with respect to initial pose
   Pose get_odo_pose() {
     tf2::Transform t_init, t_odo;
     tf2::fromMsg(initial_pose_, t_init);
@@ -235,8 +239,8 @@ public:
     return ground_truth_odo_pose_;
   }
 
-  // Lidar frame in the world: robot (odometry origin, between the drive wheels)
-  // composed with the fixed chassis -> lidar offset from the SDF.
+  // lidar pose is offset from odometry pose by set amount
+  // need to transform odo pose by that offset to get lidar pose
   Pose get_lidar_pose() {
     tf2::Transform t_robot, t_lidar;
     tf2::fromMsg(get_odo_pose(), t_robot);
@@ -308,6 +312,7 @@ private:
     cost_grid_pub_->publish(grid);
   }
 
+  // all the private functions below are helper functions to read in parameters and build structs from parameters
   Pose get_initial_pose_() {
     declare_parameter("start_x", 0.);
     declare_parameter("start_y", 0.);
@@ -372,20 +377,20 @@ private:
       .weights = vel_weights
     };
   }
+
+  
   Vector2d reassign_goal_position_(Vector2d old_goal) {
     return Vector2d(-old_goal.x(), old_goal.y());
   }
 
-  // Teleport the robot in Gazebo to new_pose, re-anchor the wheel odometry
-  // so the estimated pose matches, and stop the robot so the planner starts
-  // fresh. Returns false if the set_pose service is unavailable.
+  // teleport the robot in Gazebo to new_pose, reanchor the wheel odometry
+  // so the estimated pose matches, and stop the robot so the planner doesn't have any old velocity
+  // returns false if the set_pose service is unavailable.
   bool teleport_robot_(Pose new_pose) {
     if (!set_pose_client_->service_is_ready()) {
       RCLCPP_WARN(get_logger(), "set_pose service not available; cannot move robot");
       return false;
     }
-    // Odometry poses carry z = 0; placing the model there sinks the wheels
-    // into the ground and tilts the lidar. Always teleport to the spawn height.
     new_pose.position.z = kSpawnZ;
     auto request = std::make_shared<SetEntityPose::Request>();
     request->entity.name = "robot";
@@ -398,8 +403,7 @@ private:
         }
       });
 
-    // Wheel odometry does not see the teleport, so re-anchor the odometry
-    // frame: world = initial_pose_ * odo must now equal new_pose.
+    // need to recalculate the new initial pose because gazebo odometry does not know the robot just teleported
     tf2::Transform t_new, t_odo;
     tf2::fromMsg(new_pose, t_new);
     tf2::fromMsg(odo_pose_, t_odo);
@@ -411,7 +415,7 @@ private:
     return true;
   }
 
-  // Turn the robot in place to face goal_position_.
+  // turn the robot in place to face goal_position_.
   void face_goal_() {
     Pose robot_pose = use_ground_truth_pose_ ? get_ground_truth_odo_pose() : get_odo_pose();
     double yaw = std::atan2(goal_position_.y() - robot_pose.position.y,

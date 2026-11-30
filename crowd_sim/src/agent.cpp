@@ -48,6 +48,8 @@ enum class Side {
   RIGHT
 };
 
+// set the goal of the agent reference according to spawn_data
+// the goal is on one of the 4 sides of the square enclosing the valid spawning space
 void set_agent_goal(SpawnData& spawn_data, Agent& agent) {
   double goal_rand = (double) rand() / RAND_MAX;
   Side side;
@@ -94,27 +96,29 @@ void spawn_agents(SpawnData& spawn_data, AgentData &agent_data, std::vector<Agen
   if (!spawn_data.spawn_left_right && !spawn_data.spawn_top_bottom)
     return;
 
-  static int id = 1;
+  static int id = 1; // static so I can generate unique id every time i call the function
   double x_range = spawn_data.spawn_x_max - spawn_data.spawn_x_min;
   double y_range = spawn_data.spawn_y_max - spawn_data.spawn_y_min;
   for (int i = 0; i < spawn_data.num_agents; i++) {
     Agent agent{};
-    agent.id = id++;
+    agent.id = id++; // post increment means first agent has id of 0
     agent.radius = agent_data.person_radius;
     agent.avoid_radius = agent_data.avoid_radius;
     agent.anisotropy = agent_data.anisotropy;
     agent.repel_strength = agent_data.repel_strength;
 
+    // x and y are just somewhere within the valid spawning square
     double x = (double)rand() / RAND_MAX * x_range + spawn_data.spawn_x_min;
     double y = (double)rand() / RAND_MAX * y_range + spawn_data.spawn_y_min;
     agent.pos.x() = x;
     agent.pos.y() = y;
 
-    set_agent_goal(spawn_data, agent);
+    set_agent_goal(spawn_data, agent); // set agent goal to some randome side of the spawning square
     agents.push_back(agent);
   }
 }
 
+// creates a request that will spawn the agent geometry in gazebo using a pre-existing gazebo service
 shared_ptr<SpawnEntity::Request> make_spawn_agent_gazebo_request(const Agent& agent, const AgentData& agent_data) {
   auto request = std::make_shared<SpawnEntity::Request>();
   request->entity_factory.name = std::format("person_{}", agent.id);
@@ -127,6 +131,7 @@ shared_ptr<SpawnEntity::Request> make_spawn_agent_gazebo_request(const Agent& ag
   return request;
 }
 
+// spawns agents in the gazebo sim (only called at beginning of simulation)
 void spawn_agents_gazebo(shared_ptr<rclcpp::Client<SpawnEntity>>& client, const AgentData& agent_data, std::vector<Agent>& agents, size_t i) {
   if (i >= agents.size()) {
     return;
@@ -142,6 +147,7 @@ void spawn_agents_gazebo(shared_ptr<rclcpp::Client<SpawnEntity>>& client, const 
     });
 }
 
+// creates a request to update the position of an agent in gazebo using pre-existing gazebo service
 shared_ptr<SetEntityPose::Request> make_set_pose_request(const Agent& agent) {
   auto request = std::make_shared<SetEntityPose::Request>();
   request->entity.name = std::format("person_{}", agent.id);
@@ -227,7 +233,6 @@ void update_agents(SpawnData spawn_data, AgentData data, std::vector<Agent>& age
       // sidestep magnitude: 0 outside the cone, ramps to 1 when the neighbor is dead-ahead
       double headon = std::clamp((cos_angle - data.sidestep_cone) / (1.0 - data.sidestep_cone), 0.0, 1.0);
       headon *= headon;  // remove the kink at the cone edge
-      // sidestep direction: 2D cross product, +lat means neighbor is on the left -> steer right (f < 0 flips)
       double lat = heading.x() * a_to_b_hat.y() - heading.y() * a_to_b_hat.x();
       double f = std::clamp(-lat / data.sidestep_lat_scale, -1.0, 1.0);
       f += (1.0 - std::abs(f)) * data.sidestep_bias;  // fill the dead-ahead tie with the bias
@@ -253,6 +258,8 @@ void update_agents(SpawnData spawn_data, AgentData data, std::vector<Agent>& age
   }
 }
 
+// returns a list of just the positions of the agents as vector2d
+// does not include robot position
 vec2d_list agent_positions(const std::vector<Agent>& agents) {
   vec2d_list out;
   for (const Agent& a : agents)
@@ -261,6 +268,8 @@ vec2d_list agent_positions(const std::vector<Agent>& agents) {
   return out;
 }
 
+// returns a list of just the velocities of the agents as vector2d
+// does not include robot velocity 
 vec2d_list agent_velocities(const std::vector<Agent>& agents) {
   vec2d_list out;
   for (const Agent& a : agents)
@@ -269,21 +278,23 @@ vec2d_list agent_velocities(const std::vector<Agent>& agents) {
   return out;
 }
 
+// calls the SetEntityPose gazebo service to update the agents in the gazebo sim
 void update_agents_gazebo(shared_ptr<rclcpp::Client<SetEntityPose>>& client,
                           const std::vector<Agent>& agents) {
   for (const Agent& agent : agents) {
     if (AGENT_IS_ROBOT(agent))
       continue;
     auto request = make_set_pose_request(agent);
-    client->async_send_request(request,
+    client->async_send_request(request, // asynchronously send so future requests are not dependent on this one finishing
       [id = agent.id] (rclcpp::Client<SetEntityPose>::SharedFuture f) {
         if (!f.get()->success) {
-          RCLCPP_WARN(rclcpp::get_logger("crowd"), "set_pose for person_%u rejected", id);
+          RCLCPP_WARN(rclcpp::get_logger("crowd"), "set_pose for person_%u rejected", id); // print error in case of failure
         }
       });
   }
 }
 
+// publishes the positions and velocities of agents as a MarkerArray topic type so Rviz can visualize it
 void publish_agent_markers(rclcpp::Time time, const AgentData& agent_data, std::vector<Agent>& agents,
                            shared_ptr<Publisher<MarkerArray>> people_pub,
                            shared_ptr<Publisher<MarkerArray>> arrow_pub) {
@@ -293,6 +304,7 @@ void publish_agent_markers(rclcpp::Time time, const AgentData& agent_data, std::
   people_markers.markers.push_back(create_clear_marker("people", time));
   arrow_markers.markers.push_back(create_clear_marker("goals", time));
   for (Agent a : agents) {
+    // give the agents vs the robot a different color
     int r = AGENT_IS_ROBOT(a) ? 0 : 1;
     int g = AGENT_IS_ROBOT(a) ? 0 : 0;
     int b = AGENT_IS_ROBOT(a) ? 1 : 0;
@@ -308,6 +320,9 @@ void publish_agent_markers(rclcpp::Time time, const AgentData& agent_data, std::
   arrow_pub->publish(arrow_markers);
 }
 
+// creates the sdf segment to insert into the gazebo sdf file to create one agent
+// model is defined as static because it should not adhere to any physics in the gazebo sim
+// the crowd ros2 node is responsible for updating the positions
 std::string person_sdf(const std::string& name, double radius, double height) {
   return std::format(R"(<?xml version="1.0"?>
 <sdf version="1.10">

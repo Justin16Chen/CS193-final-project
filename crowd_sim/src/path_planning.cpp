@@ -16,8 +16,8 @@ vec2d_list smooth_velocities(const std::vector<vec2d_list> & prev_velocities,
     vec2d_list out(newest.size(), Vector2d::Zero());
     std::vector<double> weight_sum(newest.size(), 0.0);
 
-    // Align the last weight with the newest frame; if there are more frames than
-    // weights, the oldest frames are ignored.
+    // align the last weight with the newest frame
+    // if there are more frames than weights, the oldest frames are ignored.
     size_t n = std::min(prev_velocities.size(), smooth_params.weights.size());
     size_t frame0 = prev_velocities.size() - n;
     size_t weight0 = smooth_params.weights.size() - n;
@@ -37,7 +37,7 @@ vec2d_list smooth_velocities(const std::vector<vec2d_list> & prev_velocities,
     return out;
 }
 
-
+// creates the MarkerArray object to visualize estimated velocities
 MarkerArray create_velocity_markers(vec2d_list positions, 
   vec2d_list velocities, rclcpp::Time time) {
   assert(positions.size() == velocities.size());
@@ -73,7 +73,8 @@ PlanResult calculate_output(const vec2d_list& positions, const vec2d_list& veloc
   if (num_angular_vels % 2 == 0)
     num_angular_vels++;
 
-  // Row-major (speed, ang_vel) grids; total is what the argmin runs over.
+  // Row-major (speed, ang_vel)
+  // the 2d cost grid is stored as 1d list
   PlanResult result;
   CostGrid& grid = result.grid;
   size_t n_cells = (size_t)num_speeds * num_angular_vels;
@@ -83,15 +84,16 @@ PlanResult calculate_output(const vec2d_list& positions, const vec2d_list& veloc
   grid.diff_from_prev.assign(n_cells, 0.);
   grid.diff_from_preferred.assign(n_cells, 0.);
   grid.speeds.reserve(num_speeds);
-  for (int i = 0; i < num_speeds; i++) grid.speeds.push_back(IDX_TO_SPEED(predict, i));
+  for (int i = 0; i < num_speeds; i++)
+    grid.speeds.push_back(IDX_TO_SPEED(predict, i));
   grid.ang_vels.reserve(num_angular_vels);
-  for (int i = 0; i < num_angular_vels; i++) grid.ang_vels.push_back(IDX_TO_ANGULAR_VEL(predict, i));
+  for (int i = 0; i < num_angular_vels; i++)
+    grid.ang_vels.push_back(IDX_TO_ANGULAR_VEL(predict, i));
 
   int min_speed_idx = -1;
   int min_ang_vel_idx = -1;
   for (int speed_idx = 0; speed_idx < num_speeds; speed_idx++) {
     double speed = IDX_TO_SPEED(predict, speed_idx);
-    bool any_time_too_close = false;
     for (int ang_vel_idx = 0; ang_vel_idx < num_angular_vels; ang_vel_idx++) {
       double ang_vel = IDX_TO_ANGULAR_VEL(predict, ang_vel_idx);
       size_t cell = (size_t)speed_idx * num_angular_vels + ang_vel_idx;
@@ -107,12 +109,8 @@ PlanResult calculate_output(const vec2d_list& positions, const vec2d_list& veloc
         Vector2d future_robot_position = get_future_robot_position(robot_position, robot_heading, output_info);
 
         double dist_cost = calculate_dist_cost(predict, future_positions, future_robot_position);
+        // distance from agent cost is only one that needs to be evaluated for each timestep
         grid.dist[cell] = std::max(grid.dist[cell], dist_cost);
-      }
-      //grid.dist[cell] /= num_times; // normalize the distance
-      // square the cost if any timestep got too close to an agent
-      if (any_time_too_close) {
-        grid.dist[cell] *= sqrt(grid.dist[cell]);
       }
       grid.total[cell] = grid.dist[cell];
 
@@ -122,6 +120,8 @@ PlanResult calculate_output(const vec2d_list& positions, const vec2d_list& veloc
         .time = predict.ahead_time
       };
       prev_output_info.time = predict.ahead_time;
+      // these 3 costs do not need to be evaulated per timestep
+      // they only care about the last timestep (predict.ahead_time)
       double away_from_goal_cost = calculate_dist_from_goal_cost(predict, robot_position, robot_heading, goal_position, output_info);
       double diff_from_prev_output_cost = calculate_diff_from_prev_output_cost(predict, output_info, prev_output_info);
       double diff_from_preferred_speed_cost = calculate_diff_from_preferred_speed_cost(predict, speed);
@@ -129,7 +129,7 @@ PlanResult calculate_output(const vec2d_list& positions, const vec2d_list& veloc
       grid.diff_from_prev[cell] += diff_from_prev_output_cost;
       grid.diff_from_preferred[cell] += diff_from_preferred_speed_cost;
 
-      // update update total cost and pick if the dist_cost is valid
+      // update update total cost and the minimum trajectory
       grid.total[cell] += away_from_goal_cost + diff_from_prev_output_cost + diff_from_preferred_speed_cost;
       bool found_new_min = false;
       if (min_speed_idx == -1)
@@ -145,7 +145,7 @@ PlanResult calculate_output(const vec2d_list& positions, const vec2d_list& veloc
     }
   }
   if (min_speed_idx == -1) {
-    // every cell is invalid: fall back to max speed, straight ahead
+    // every cell is invalid so just go max speed straight ahead
     min_speed_idx = num_speeds - 1;
     min_ang_vel_idx = ANGULAR_VEL_TO_IDX(predict, 0.);
   }
@@ -178,7 +178,6 @@ PlanResult calculate_output(const vec2d_list& positions, const vec2d_list& veloc
 
   double best_speed = IDX_TO_SPEED(predict, min_speed_idx);
   double best_ang_vel = IDX_TO_ANGULAR_VEL(predict, min_ang_vel_idx);
-  //RCLCPP_INFO(rclcpp::get_logger("calculating cmd_vel"), "best speed: (%.5lf) | best ang_vel: (%.5lf)", best_speed, RAD2DEG(best_ang_vel));
   result.cmd.linear.set__x(best_speed);
   result.cmd.angular.set__z(best_ang_vel);
   return result;

@@ -4,6 +4,7 @@
 
 using geometry_msgs::msg::Point;
 
+// helper function create a ColorRGBA given the color values
 ColorRGBA make_color(double r, double g, double b, double a) {
   ColorRGBA color;
   color.r = r;
@@ -13,6 +14,7 @@ ColorRGBA make_color(double r, double g, double b, double a) {
   return color;
 }
 
+// creates a marker that indicates all previous information in the topic should be cleared
 Marker create_clear_marker(std::string name, rclcpp::Time time) {
   Marker clear;
   clear.header.frame_id = "odom";
@@ -23,6 +25,7 @@ Marker create_clear_marker(std::string name, rclcpp::Time time) {
   return clear;
 }
 
+// creates a cylinder marker object that rviz can display
 Marker create_marker_cylinder(std::string name, int id, rclcpp::Time time, const Eigen::Vector3d& pos,
   double radius, double height, ColorRGBA color) {
   Marker m;
@@ -43,6 +46,7 @@ Marker create_marker_cylinder(std::string name, int id, rclcpp::Time time, const
   return m;
 }
 
+// creates an arrow marker object that rviz can display
 Marker create_marker_arrow(std::string name, int id, rclcpp::Time time, const Eigen::Vector3d& from,
   const Eigen::Vector3d& to, ColorRGBA color) {
   Marker m;
