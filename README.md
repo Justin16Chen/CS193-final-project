@@ -110,7 +110,7 @@ Crowd_sim is the main package
 6. use lidar data to estimate the positions and velocities of people
 6. write the algorithm for the robot to pathfind around the moving people assuming constant commanded output
 
-future plans:
+## Future Plans:
  - use smoothing algorithms to improve lidar position accuracy
  - use lidar to correct IMU drift by localizing off of walls for a better estiated robot position
  - create a small neural network where inputs are estimated positions and velocities of people and outputs are commanded speed and angular velocity and train it with reinforcement learning
