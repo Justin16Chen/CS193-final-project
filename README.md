@@ -26,6 +26,7 @@ Flow Diagram:
  - a path planning algorithm so the robot can navigate to its goal while avoiding people
 
 ## Setup
+NOTE: since this project uses ros2 and gazebo (both of which take a while to install), it is not possible for anyone to get a running version within 5 minutes.
 
 This project runs on Ubuntu 24.04 with ROS 2 Jazzy and Gazebo Harmonic. It has only been tested
 on Windows through WSL2, but a native Ubuntu 24.04 machine should work the same way (skip step 1).
