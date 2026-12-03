@@ -439,9 +439,10 @@ private:
     declare_parameter("predict_params.speed_resolution", 0.5);
     declare_parameter("predict_params.max_angular_vel_deg", 0.5);
     declare_parameter("predict_params.angular_vel_resolution_deg", 0.5);
-    declare_parameter("predict_params.min_valid_dist", 0.65);
     declare_parameter("predict_params.dist_cost", 1.);
     declare_parameter("predict_params.dist_cost_guassian_b", 1.);
+    declare_parameter("predict_params.min_valid_dist", 0.65);
+    declare_parameter("predict_params.too_close_cost", 1.5);
     declare_parameter("predict_params.away_from_goal_cost", 0.5);
     declare_parameter("predict_params.diff_from_prev_output_cost", 0.5);
     declare_parameter("predict_params.diff_from_preferred_speed_cost", 0.5);
@@ -457,9 +458,10 @@ private:
       .speed_resolution = get_parameter("predict_params.speed_resolution").as_double(),
       .max_angular_vel = DEG2RAD(get_parameter("predict_params.max_angular_vel_deg").as_double()),
       .angular_vel_resolution = DEG2RAD(get_parameter("predict_params.angular_vel_resolution_deg").as_double()),
-      .min_valid_dist = get_parameter("predict_params.min_valid_dist").as_double(),
       .dist_cost = get_parameter("predict_params.dist_cost").as_double(),
       .dist_cost_guassian_b = get_parameter("predict_params.dist_cost_guassian_b").as_double(),
+      .min_valid_dist = get_parameter("predict_params.min_valid_dist").as_double(),
+      .too_close_cost = get_parameter("predict_params.too_close_cost").as_double(),
       .away_from_goal_cost = get_parameter("predict_params.away_from_goal_cost").as_double(),
       .diff_from_prev_output_cost = get_parameter("predict_params.diff_from_prev_output_cost").as_double(),
       .diff_from_preferred_speed_cost = get_parameter("predict_params.diff_from_preferred_speed_cost").as_double()

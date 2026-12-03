@@ -26,9 +26,10 @@ struct PredictParams {
   double speed_resolution;
   double max_angular_vel;
   double angular_vel_resolution;
-  double min_valid_dist;
   double dist_cost;
   double dist_cost_guassian_b;
+  double min_valid_dist;
+  double too_close_cost;
   double away_from_goal_cost;
   double diff_from_prev_output_cost;
   double diff_from_preferred_speed_cost;

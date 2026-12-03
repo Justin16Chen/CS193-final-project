@@ -96,22 +96,24 @@ void spawn_agents(SpawnData& spawn_data, AgentData &agent_data, std::vector<Agen
   if (!spawn_data.spawn_left_right && !spawn_data.spawn_top_bottom)
     return;
 
-  static int id = 1; // static so I can generate unique id every time i call the function
+  static uint32_t id = 1; // static so I can generate unique id every time i call the function
   double x_range = spawn_data.spawn_x_max - spawn_data.spawn_x_min;
   double y_range = spawn_data.spawn_y_max - spawn_data.spawn_y_min;
   for (int i = 0; i < spawn_data.num_agents; i++) {
-    Agent agent{};
-    agent.id = id++; // post increment means first agent has id of 0
-    agent.radius = agent_data.person_radius;
-    agent.avoid_radius = agent_data.avoid_radius;
-    agent.anisotropy = agent_data.anisotropy;
-    agent.repel_strength = agent_data.repel_strength;
-
     // x and y are just somewhere within the valid spawning square
     double x = (double)rand() / RAND_MAX * x_range + spawn_data.spawn_x_min;
     double y = (double)rand() / RAND_MAX * y_range + spawn_data.spawn_y_min;
-    agent.pos.x() = x;
-    agent.pos.y() = y;
+
+    Agent agent = {
+      .id = id++,
+      .pos = Vector2d(x, y),
+      .vel = Vector2d::Zero(),
+      .goal = Vector2d::Zero(), // set in set_agent_goal function
+      .radius = agent_data.person_radius,
+      .avoid_radius = agent_data.avoid_radius,
+      .anisotropy = agent_data.anisotropy,
+      .repel_strength = agent_data.repel_strength
+    };
 
     set_agent_goal(spawn_data, agent); // set agent goal to some randome side of the spawning square
     agents.push_back(agent);

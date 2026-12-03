@@ -65,7 +65,7 @@ double calculate_dist_cost(PredictParams predict_params, const vec2d_list& posit
     double amount = std::exp(-dist_sq / two_b_sq);
     // weight the ones that are too close much harsher
     if (sqrt(dist_sq) < predict_params.min_valid_dist)
-      amount *= sqrt(amount);
+      amount *= predict_params.too_close_cost;
     total += amount;
   }
   return predict_params.dist_cost * total;
