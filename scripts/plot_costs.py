@@ -2,9 +2,18 @@
 """Plot the planner's cost grid for tuning controller_params.yaml.
 
 Modes
-  plot_costs.py
-  plot_costs.py --video      
-  plot_costs.py --reload     
+  plot_costs.py              snapshot the latest grid to a PNG and show it
+  plot_costs.py --video      live window that follows the planner
+  plot_costs.py --reload     push controller_params.yaml to the controller, replan, snapshot
+
+Panels (--plots, default 123456)
+  1 total   2 dist_cost   3 away_from_goal_cost   4 diff_from_prev_output_cost
+  5 diff_from_preferred_speed_cost   6 scene   7 slices through the chosen cell
+  Panels are drawn left to right in the order given: the first three on the top
+  row, the next three below them, and a seventh in a tall column on the right.
+  Unused rows/columns are dropped.  e.g.  --plots 1267   --plots 1 2 6 7
+
+--size N  draws the window (and the PNG) at N% of the normal size, 50..150.
 """
 import argparse
 import os
@@ -16,7 +25,7 @@ import numpy as np
 import matplotlib
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
-from matplotlib.patches import Circle, FancyArrowPatch
+from matplotlib.patches import Circle, FancyArrow
 
 import yaml
 import rclpy
@@ -35,13 +44,25 @@ PARAM_PREFIX = "predict_params."
 AGENT_RADIUS = 0.2      # matches person_radius in crowd_params.yaml
 KART_HALF_LEN = 0.33    # chassis is 0.667 x 0.333
 
-COMPONENTS = [
-    ("total", "total"),
-    ("dist", "dist_cost"),
-    ("away_from_goal", "away_from_goal_cost"),
-    ("diff_from_prev", "diff_from_prev_output_cost"),
-    ("diff_from_preferred", "diff_from_preferred_speed_cost"),
-]
+# panel id -> (CostGrid field or special name, title)
+PANELS = {
+    1: ("total", "total"),
+    2: ("dist", "dist_cost"),
+    3: ("away_from_goal", "away_from_goal_cost"),
+    4: ("diff_from_prev", "diff_from_prev_output_cost"),
+    5: ("diff_from_preferred", "diff_from_preferred_speed_cost"),
+    6: ("scene", "scene"),
+    7: ("slice", "slices through the chosen cell"),
+}
+DEFAULT_PLOTS = [1, 2, 3, 4, 5, 6]
+
+# layout, in inches at --size 100: grid cells, the tall right column, and the
+# text margins (margins stay in inches so labels keep their room at any size)
+CELL_W, CELL_H, RIGHT_W = 5.0, 3.7, 5.4
+MARGIN_L, MARGIN_R, MARGIN_B, MARGIN_T = 0.75, 0.3, 0.6, 0.95
+MIN_W = 10.5
+WSPACE, HSPACE = 0.5, 0.45
+SAVE_DPI = 110
 
 GRID_QOS = QoSProfile(depth=1,
                       reliability=ReliabilityPolicy.RELIABLE,
@@ -69,6 +90,7 @@ def call(node, client, request, what, timeout_s):
     if not future.done():
         raise SystemExit(f"{what}: no response within {timeout_s:.0f}s")
     return future.result()
+
 
 # python ros2 node that subscribes to cost_grid
 class GridSource:
@@ -135,7 +157,7 @@ class GridSource:
 
 # ----------------------------------------------------------------------------- geometry
 
-# used for drawing the arced paths in the display on the very right
+# used for drawing the arced paths in the scene panel
 def arc_points(x, y, yaw, speed, ang_vel, horizon, n=40):
     t = np.linspace(0.0, horizon, n)
     if abs(ang_vel) < 1e-5:
@@ -157,25 +179,29 @@ def cell_edges(v):
     return np.concatenate([v - step / 2, [v[-1] + step / 2]])
 
 
-class StickyRange:
-    """A (lo, hi) display range that only changes when the data leaves it or shrinks
-    well inside it. Keeping it fixed between changes is what lets live mode blit
-    instead of re-laying-out colorbars and tick labels every frame."""
+def parse_plots(tokens):
+    """'1267', '1 2 6 7' or '1,2,6,7' -> [1, 2, 6, 7]; validates ids, duplicates and count."""
+    digits = "".join(tokens).replace(",", "").replace(" ", "")
+    if not digits:
+        raise argparse.ArgumentTypeError("--plots needs at least one panel id")
+    ids = []
+    for ch in digits:
+        if not ch.isdigit() or int(ch) not in PANELS:
+            raise argparse.ArgumentTypeError(f"--plots: '{ch}' is not a panel id (1-7)")
+        if int(ch) in ids:
+            raise argparse.ArgumentTypeError(f"--plots: panel {ch} given twice")
+        ids.append(int(ch))
+    return ids
 
-    def __init__(self, pad=0.3, shrink=0.25):
-        self.lo = self.hi = None
-        self.pad = pad          # extra room added around the data when the range is reset
-        self.shrink = shrink    # reset when the data occupies less than this fraction of the range
 
-    def fit(self, lo, hi):
-        """Returns True if the range changed."""
-        if hi - lo < 1e-12:
-            lo, hi = lo - 0.1, hi + 0.1
-        if self.lo is None or lo < self.lo or hi > self.hi or (hi - lo) < self.shrink * (self.hi - self.lo):
-            span = hi - lo
-            self.lo, self.hi = lo - self.pad * span, hi + self.pad * span
-            return True
-        return False
+def layout_for(n):
+    """(rows, cols, has_right_column) for n panels: the first six fill a row-major
+    grid of up to 2x3, a seventh takes a column on the right spanning both rows."""
+    if n > 7:
+        raise ValueError("at most 7 panels")
+    cols = min(n, 3)
+    rows = 1 if n <= 3 else 2
+    return rows, cols, n == 7
 
 
 # ----------------------------------------------------------------------------- figure
@@ -183,21 +209,41 @@ class StickyRange:
 class CostFigure:
     """Builds the figure once and updates artists in place for each new grid.
 
-    live=False: constrained layout, every update is followed by a normal full draw.
-    live=True:  after the first full draw the static parts (axes, ticks, colorbars,
+    live=False: every update is followed by a normal full draw.
+    live=True:  after the first full draw the static parts (axes frames, ticks,
                 legends) are cached and each frame restores them and draws only the
-                dynamic artists (blitting). A full draw happens again only when a
-                color scale or slice range moves, the grid shape changes, or the
-                window is resized.
+                dynamic artists (blitting). Colorbars and the slice axes are drawn
+                as whole axes every frame, so color scales and the slice range can
+                change without a full redraw; a full draw happens again only when
+                the grid shape changes or the window is resized.
     """
 
-    def __init__(self, map_range, live=False):
+    def __init__(self, map_range, plots=DEFAULT_PLOTS, scale=1.0, live=False):
         self.map_range = map_range
+        self.plots = list(plots)
+        self.scale = scale
         self.live = live
-        self.fig = plt.figure(figsize=(21, 9), constrained_layout=True)
+        rows, cols, right = layout_for(len(self.plots))
+        self.rows, self.cols, self.right = rows, cols, right
+        w_in = MARGIN_L + MARGIN_R + cols * CELL_W + (RIGHT_W if right else 0.0)
+        w_in = max(w_in, MIN_W)   # the header needs some width even for one panel
+        # the header is two lines when the figure is wide enough, four otherwise
+        self.wide_header = w_in >= 16.0
+        margin_t = MARGIN_T if self.wide_header else MARGIN_T + 0.45
+        if any(self.plots[i] == 7 for i in (0, 1, 2, 6) if i < len(self.plots)):
+            margin_t += 0.3       # the slice panel's top axis (speed) sits above its title
+        h_in = MARGIN_B + margin_t + rows * CELL_H
+        # --size scales the whole picture uniformly: figure and text (the title,
+        # label, tick and legend sizes are all relative to font.size)
+        matplotlib.rcParams["font.size"] = matplotlib.rcParamsDefault["font.size"] * scale
+        self.fig = plt.figure(figsize=(w_in * scale, h_in * scale))
+        self.fig.subplots_adjust(left=MARGIN_L / w_in, right=1 - MARGIN_R / w_in,
+                                 bottom=MARGIN_B / h_in, top=1 - margin_t / h_in,
+                                 wspace=WSPACE, hspace=HSPACE)
         self.shape = None
-        self.images, self.stars, self.titles, self.ranges = {}, {}, {}, {}
-        self.slice_range = StickyRange()
+        self.images, self.stars, self.titles, self.cbars = {}, {}, {}, {}
+        self.ax_map = self.ax_slice = None
+        self.map_artists = []
         self.background = None
         self.need_full = True
         if live:
@@ -207,54 +253,87 @@ class CostFigure:
         self.need_full = True
 
     # -- layout -------------------------------------------------------------
+    def _slot_axes(self):
+        """One axes per requested panel, in the order given."""
+        rows, cols, right = self.rows, self.cols, self.right
+        ratios = [1.0] * cols + ([RIGHT_W / CELL_W] if right else [])
+        gs = self.fig.add_gridspec(rows, cols + int(right), width_ratios=ratios)
+        axes = []
+        for i, _ in enumerate(self.plots):
+            if i == 6:
+                axes.append(self.fig.add_subplot(gs[:, cols]))
+            else:
+                axes.append(self.fig.add_subplot(gs[i // 3, i % 3]))
+        return axes
+
     def _build(self, msg):
         self.fig.clf()
-        gs = self.fig.add_gridspec(2, 4, width_ratios=[1, 1, 1, 1.15])
+        self.images, self.stars, self.titles, self.cbars = {}, {}, {}, {}
+        self.ax_map = self.ax_slice = None
+        self.map_artists = []
         speeds = np.asarray(msg.speeds)
         ang_deg = np.degrees(np.asarray(msg.ang_vels))
         n_s, n_a = len(speeds), len(ang_deg)
         extent = [cell_edges(ang_deg)[0], cell_edges(ang_deg)[-1],
                   cell_edges(speeds)[0], cell_edges(speeds)[-1]]
 
-        slots = [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1)]
-        for (r, c), (field, label) in zip(slots, COMPONENTS):
-            ax = self.fig.add_subplot(gs[r, c])
-            im = ax.imshow(np.zeros((n_s, n_a)), origin="lower", aspect="auto",
-                           extent=extent, cmap="viridis", animated=self.live)
-            self.fig.colorbar(im, ax=ax, shrink=0.85)
-            (star,) = ax.plot([], [], marker="*", color="red", markersize=14,
-                              markeredgecolor="white", linestyle="none", animated=self.live)
-            ax.set_xlabel("angular velocity [deg/s]")
-            ax.set_ylabel("speed [m/s]")
-            self.images[field] = im
-            self.stars[field] = star
-            self.titles[field] = ax.set_title(label)
-            self.titles[field].set_animated(self.live)
-            self.ranges[field] = StickyRange()
+        for pid, ax in zip(self.plots, self._slot_axes()):
+            field, label = PANELS[pid]
+            if field == "scene":
+                self._build_map(ax)
+            elif field == "slice":
+                self._build_slice(ax, extent)
+            else:
+                self._build_heatmap(ax, field, label, n_s, n_a, extent)
 
-        # slices through the chosen cell
-        self.ax_slice = self.fig.add_subplot(gs[1, 2])
-        (self.slice_w,) = self.ax_slice.plot([], [], animated=self.live)
-        self.ax_slice.set_xlabel("angular velocity [deg/s]")
-        self.ax_slice.set_ylabel("total cost")
-        self.ax_slice.set_xlim(extent[0], extent[1])
-        self.ax_slice2 = self.ax_slice.twiny()
-        (self.slice_v,) = self.ax_slice2.plot([], [], color="tab:orange", animated=self.live)
+        self.suptitle = self.fig.suptitle("", fontsize=11 * self.scale)
+        self.suptitle.set_animated(self.live)
+        self.shape = (n_s, n_a)
+        self.speeds, self.ang_deg = speeds, ang_deg
+        self.need_full = True
+
+    def _build_heatmap(self, ax, field, label, n_s, n_a, extent):
+        im = ax.imshow(np.zeros((n_s, n_a)), origin="lower", aspect="auto",
+                       extent=extent, cmap="viridis", animated=self.live)
+        cbar = self.fig.colorbar(im, ax=ax, shrink=0.85)
+        cbar.ax.set_animated(self.live)   # redrawn whole each frame so its ticks can follow the data
+        (star,) = ax.plot([], [], marker="*", color="red", markersize=14 * self.scale,
+                          markeredgecolor="white", linestyle="none", animated=self.live)
+        ax.set_xlabel("angular velocity [deg/s]")
+        ax.set_ylabel("speed [m/s]")
+        self.images[field] = im
+        self.stars[field] = star
+        self.cbars[field] = cbar
+        self.titles[field] = ax.set_title(label)
+        self.titles[field].set_animated(self.live)
+
+    def _build_slice(self, ax, extent):
+        # the whole axes (and its twin) is redrawn each frame in live mode, so the
+        # lines inside stay non-animated: Axes.draw skips animated children
+        self.ax_slice = ax
+        (self.slice_w,) = ax.plot([], [])
+        ax.set_xlabel("angular velocity [deg/s]")
+        ax.set_ylabel("total cost")
+        ax.set_xlim(extent[0], extent[1])
+        self.ax_slice2 = ax.twiny()
+        (self.slice_v,) = self.ax_slice2.plot([], [], color="tab:orange")
         self.ax_slice2.set_xlabel("speed [m/s]")
         self.ax_slice2.set_xlim(extent[2], extent[3])
-        self.ax_slice.set_title("slices through the chosen cell")
-        self.slice_legend = self.ax_slice.legend([self.slice_w, self.slice_v], ["", ""], loc="upper right")
-        self.slice_legend.set_animated(self.live)
+        ax.set_title(PANELS[7][1])
+        self.slice_legend = ax.legend([self.slice_w, self.slice_v], ["", ""], loc="upper right")
+        ax.set_animated(self.live)
+        self.ax_slice2.set_animated(self.live)
 
-        # top-down map, spans both rows, kart-centred so its limits never change
+    def _build_map(self, ax):
+        # top-down map, kart-centred so its limits never change
         R = self.map_range
-        self.ax_map = self.fig.add_subplot(gs[:, 3])
-        self.ax_map.set_aspect("equal")
-        self.ax_map.grid(True, alpha=0.3)
-        self.ax_map.set_xlim(-R, R)
-        self.ax_map.set_ylim(-R, R)
-        self.ax_map.set_xlabel("x relative to kart [m]  (world axes)")
-        self.ax_map.set_ylabel("y relative to kart [m]")
+        self.ax_map = ax
+        ax.set_aspect("equal")
+        ax.grid(True, alpha=0.3)
+        ax.set_xlim(-R, R)
+        ax.set_ylim(-R, R)
+        ax.set_xlabel("x relative to kart [m]  (world axes)")
+        ax.set_ylabel("y relative to kart [m]")
         handles = [
             Line2D([], [], color="tab:green", lw=2.5, label="chosen path (horizon)"),
             Line2D([], [], color="grey", lw=1.5, ls=":", label="previous command"),
@@ -262,16 +341,10 @@ class CostFigure:
             Line2D([], [], color="darkred", lw=1.5, label="agent velocity (1 s)"),
             Line2D([], [], marker="X", color="tab:purple", ls="none", ms=10, label="goal"),
         ]
-        self.ax_map.legend(handles=handles, loc="upper left", fontsize=8)
-        self.map_title = self.ax_map.set_title("scene")
+        ax.legend(handles=handles, loc="upper left", fontsize=8 * self.scale)
+        self.map_title = ax.set_title("scene")
         self.map_title.set_animated(self.live)
         self.map_artists = []
-
-        self.suptitle = self.fig.suptitle("", fontsize=11)
-        self.suptitle.set_animated(self.live)
-        self.shape = (n_s, n_a)
-        self.speeds, self.ang_deg = speeds, ang_deg
-        self.need_full = True
 
     # -- per-message update -------------------------------------------------
     def update(self, msg):
@@ -281,50 +354,44 @@ class CostFigure:
         speeds, ang_deg = self.speeds, self.ang_deg
         bs, ba = msg.best_speed_idx, msg.best_ang_vel_idx
 
-        for field, label in COMPONENTS:
+        for field, im in self.images.items():
             g = np.asarray(getattr(msg, field), dtype=float).reshape(n_s, n_a)
-            im = self.images[field]
             im.set_data(g)
             lo, hi = float(g.min()), float(g.max())
-            rng = self.ranges[field]
-            if self.live:
-                if rng.fit(lo, hi):
-                    im.set_clim(rng.lo, rng.hi)
-                    self.need_full = True
-            elif hi - lo < 1e-12:
+            if hi - lo < 1e-12:
                 im.set_clim(lo - 0.1, hi + 0.1)   # flat panel: keep a sane color scale
             else:
                 im.set_clim(lo, hi)
             self.stars[field].set_data([ang_deg[ba]], [speeds[bs]])
-            self.titles[field].set_text(f"{label}  (min {lo:.3g}, max {hi:.3g})")
+            self.titles[field].set_text(f"{PANELS_BY_FIELD[field]}  (min {lo:.3g}, max {hi:.3g})")
 
-        total = np.asarray(msg.total, dtype=float).reshape(n_s, n_a)
-        row, col = total[bs, :], total[:, ba]
-        self.slice_w.set_data(ang_deg, row)
-        self.slice_v.set_data(speeds, col)
-        lo, hi = float(min(row.min(), col.min())), float(max(row.max(), col.max()))
-        if self.live:
-            if self.slice_range.fit(lo, hi):
-                self.ax_slice.set_ylim(self.slice_range.lo, self.slice_range.hi)
-                self.need_full = True
-        else:
+        if self.ax_slice is not None:
+            total = np.asarray(msg.total, dtype=float).reshape(n_s, n_a)
+            row, col = total[bs, :], total[:, ba]
+            self.slice_w.set_data(ang_deg, row)
+            self.slice_v.set_data(speeds, col)
+            lo, hi = float(min(row.min(), col.min())), float(max(row.max(), col.max()))
             span = max(hi - lo, 1e-6)
             self.ax_slice.set_ylim(lo - 0.05 * span, hi + 0.05 * span)
-        texts = self.slice_legend.get_texts()
-        texts[0].set_text(f"total @ speed={speeds[bs]:.2f}")
-        texts[1].set_text(f"total @ ang_vel={ang_deg[ba]:.1f} deg/s")
+            texts = self.slice_legend.get_texts()
+            texts[0].set_text(f"total @ speed={speeds[bs]:.2f}")
+            texts[1].set_text(f"total @ ang_vel={ang_deg[ba]:.1f} deg/s")
 
-        self._draw_map(msg)
+        if self.ax_map is not None:
+            self._draw_map(msg)
 
-        self.suptitle.set_text(
+        parts = [
             f"sim t = {sim_time(msg):.3f} s   |   robot ({msg.robot_x:.2f}, {msg.robot_y:.2f}) "
-            f"yaw {np.degrees(msg.robot_yaw):.1f} deg   |   goal ({msg.goal_x:.2f}, {msg.goal_y:.2f})   |   "
+            f"yaw {np.degrees(msg.robot_yaw):.1f} deg   |   goal ({msg.goal_x:.2f}, {msg.goal_y:.2f})",
             f"{msg.num_agents} agents   |   chosen: speed {speeds[bs]:.2f} m/s, "
             f"ang vel {ang_deg[ba]:.1f} deg/s   |   prev: {msg.prev_speed:.2f} m/s, "
-            f"{np.degrees(msg.prev_ang_vel):.1f} deg/s\n"
+            f"{np.degrees(msg.prev_ang_vel):.1f} deg/s",
             f"weights: dist {msg.dist_cost_weight:g}   away_from_goal {msg.away_from_goal_weight:g}   "
-            f"diff_from_prev {msg.diff_from_prev_weight:g}   diff_from_preferred {msg.diff_from_preferred_weight:g}"
-            f"   |   ahead {msg.ahead_time:g} s   ignore_dist {msg.ignore_dist_threshold:g} m")
+            f"diff_from_prev {msg.diff_from_prev_weight:g}   diff_from_preferred {msg.diff_from_preferred_weight:g}",
+            f"ahead {msg.ahead_time:g} s   ignore_dist {msg.ignore_dist_threshold:g} m",
+        ]
+        sep = "   |   " if self.wide_header else "\n"
+        self.suptitle.set_text(sep.join(parts[:2]) + "\n" + sep.join(parts[2:]))
 
     def _draw_map(self, msg):
         ax = self.ax_map
@@ -341,9 +408,11 @@ class CostFigure:
             (ln,) = ax.plot(x, y, **kw)
             return add(ln)
 
-        def arrow(x0, y0, x1, y1, color, lw):
-            return add(ax.add_patch(FancyArrowPatch((x0, y0), (x1, y1), arrowstyle="->",
-                                                    mutation_scale=12, color=color, lw=lw)))
+        def arrow(x0, y0, dx, dy, color, lw, head):
+            # a plain polygon arrow: much cheaper to build than FancyArrowPatch
+            return add(ax.add_patch(FancyArrow(x0, y0, dx, dy, width=0.02 * lw, head_width=head,
+                                               head_length=1.3 * head, length_includes_head=True,
+                                               color=color, lw=0)))
 
         rx, ry, yaw = msg.robot_x, msg.robot_y, msg.robot_yaw
         T = msg.ahead_time
@@ -362,8 +431,8 @@ class CostFigure:
                  alpha=0.5, linestyle="none")
             speed = float(np.hypot(vx[i], vy[i]))
             if speed > 1e-3:
-                arrow(px, py, px + vx[i], py + vy[i], "darkred", 1.5)
-                add(ax.text(px + 0.25, py + 0.25, f"{speed:.1f} m/s", fontsize=8, color="darkred"))
+                arrow(px, py, vx[i], vy[i], "darkred", 1.5, 0.15)
+                add(ax.text(px + 0.25, py + 0.25, f"{speed:.1f} m/s", fontsize=8 * self.scale, color="darkred"))
 
         # previous command path (grey) and chosen path (green) over the horizon
         if msg.prev_speed > 1e-3:
@@ -376,7 +445,7 @@ class CostFigure:
         # kart body and heading
         c, s = np.cos(yaw), np.sin(yaw)
         add(ax.add_patch(Circle((0, 0), KART_HALF_LEN, color="tab:blue", alpha=0.35)))
-        arrow(0, 0, 0.8 * c, 0.8 * s, "tab:blue", 2)
+        arrow(0, 0, 0.8 * c, 0.8 * s, "tab:blue", 2, 0.2)
 
         # goal: marker if inside the view; the dashed bearing line always points at it
         gx, gy = msg.goal_x - rx, msg.goal_y - ry
@@ -390,14 +459,18 @@ class CostFigure:
 
     # -- drawing ------------------------------------------------------------
     def _dynamic_artists(self):
+        """Everything redrawn on top of the cached background each live frame, in z order."""
         yield from self.images.values()
         yield from self.stars.values()
         yield from self.titles.values()
-        yield self.slice_w
-        yield self.slice_v
-        yield self.slice_legend
+        for cbar in self.cbars.values():
+            yield cbar.ax
+        if self.ax_slice is not None:
+            yield self.ax_slice
+            yield self.ax_slice2
         yield from self.map_artists
-        yield self.map_title
+        if self.ax_map is not None:
+            yield self.map_title
         yield self.suptitle
 
     def render(self):
@@ -406,10 +479,6 @@ class CostFigure:
         if not self.live or self.need_full or self.background is None:
             canvas.draw()
             if self.live:
-                # the first full draw fixes the layout; later ones (range changes,
-                # resizes) skip the expensive constrained-layout solve
-                if self.fig.get_layout_engine() is not None:
-                    self.fig.set_layout_engine("none")
                 self.background = canvas.copy_from_bbox(self.fig.bbox)
                 self.need_full = False
                 # a full draw skips animated artists; paint them on top now
@@ -430,11 +499,14 @@ class CostFigure:
         # animated artists are skipped by a normal draw; savefig needs them visible
         for a in self._dynamic_artists():
             a.set_animated(False)
-        self.fig.savefig(path, dpi=110)
+        self.fig.savefig(path, dpi=SAVE_DPI)
         for a in self._dynamic_artists():
             a.set_animated(self.live)
         self.need_full = True
         return path
+
+
+PANELS_BY_FIELD = {field: label for field, label in PANELS.values()}
 
 
 def default_out_path(msg, reload_mode):
@@ -451,7 +523,7 @@ def run_once(src, args):
         print(f"no CostGrid received on /cost_grid within {args.timeout:.0f}s. "
               "Is the controller running, and has it processed at least one lidar scan?", file=sys.stderr)
         return 1
-    figure = CostFigure(args.map_range)
+    figure = CostFigure(args.map_range, args.plots, args.size / 100.0)
     figure.update(msg)
     out_path = args.output or default_out_path(msg, bool(args.reload))
     print(figure.save(out_path))
@@ -463,7 +535,7 @@ def run_once(src, args):
 
 
 def run_video(src, args):
-    figure = CostFigure(args.map_range, live=True)
+    figure = CostFigure(args.map_range, args.plots, args.size / 100.0, live=True)
     figure.fig.canvas.manager.set_window_title("cost grid (live)  -  press 's' to save a snapshot")
     state = {"msg": None, "frames": 0, "t0": time.monotonic(),
              "ticks": 0, "t_update": 0.0, "t_render": 0.0, "full_draws": 0}
@@ -527,10 +599,24 @@ def run_video(src, args):
     return 0
 
 
+def size_percent(text):
+    try:
+        v = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("--size must be an integer percentage")
+    if not 50 <= v <= 150:
+        raise argparse.ArgumentTypeError("--size must be between 50 and 150")
+    return v
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--video", action="store_true", help="live window that follows the planner")
     ap.add_argument("--fps", type=float, default=15.0, help="max redraw rate in --video mode (default 15)")
+    ap.add_argument("--plots", nargs="+", metavar="IDS", default=None,
+                    help="panels to draw, left to right, as digits 1-7 (default 123456; see above)")
+    ap.add_argument("--size", type=size_percent, default=100, metavar="PCT",
+                    help="window and PNG size as a percentage of normal, 50-150 (default 100)")
     ap.add_argument("--map-range", type=float, default=6.0, metavar="M",
                     help="half-width of the scene panel around the kart in metres (default 6)")
     ap.add_argument("--output", "-o", help="PNG path (default: crowd_sim/tuning/cost_grid_<simtime>.png)")
@@ -540,6 +626,10 @@ def main():
                     help="push predict_params from controller_params.yaml (or YAML) to the running "
                          "controller, replan from its last scan, then plot")
     args = ap.parse_args()
+    try:
+        args.plots = parse_plots(args.plots) if args.plots else list(DEFAULT_PLOTS)
+    except argparse.ArgumentTypeError as e:
+        ap.error(str(e))
 
     if args.no_show and not args.video:
         matplotlib.use("Agg")   # headless; must be set before the first figure is created

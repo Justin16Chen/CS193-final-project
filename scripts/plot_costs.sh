@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Snapshot the planner cost grid to crowd_sim/tuning/. Any arguments are
-# passed through to plot_costs.py (for example --surface or -o path.png).
+# passed through to plot_costs.py (for example --video, --plots 1267, --size 75, -o path.png).
 set -eo pipefail   # no -u: ROS setup.bash reads optional unset vars
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

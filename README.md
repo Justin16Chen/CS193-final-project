@@ -169,6 +169,12 @@ Save a single cost grid snapshot to `crowd_sim/tuning/`:
 ```bash
 ~/ros2_ws/src/cs193project/scripts/plot_costs.sh
 ```
+Both accept `--plots` (which panels, left to right: `1` total, `2` dist, `3` away_from_goal,
+`4` diff_from_prev_output, `5` diff_from_preferred_speed, `6` scene, `7` slices through the
+chosen cell; default `123456`) and `--size` (50-150, percent of the normal window size):
+```bash
+~/ros2_ws/src/cs193project/scripts/plot_costs.sh --video --plots 1267 --size 75
+```
 Push edited `controller_params.yaml` values into the running controller and replan:
 ```bash
 ~/ros2_ws/src/cs193project/scripts/plot_costs.sh --reload
